@@ -94,37 +94,104 @@ def _match_prefix(groups, messages):
 
 
 class NativeSessions:
-    def __init__(self, ttl=1800, limit=512):
+    """Bounded cache of native conversations.
+
+    One logical affinity key may legitimately see multiple conversation
+    branches (for example, a retried request, an edited message, or a sub-agent
+    sharing a session id).  Keep several branches per key and reuse the one
+    whose stored history has the longest matching prefix.
+    """
+
+    def __init__(self, ttl=1800, limit=512, branches_per_key=8):
         self.ttl, self.limit = ttl, limit
-        self.entries = OrderedDict()
+        self.branches_per_key = max(1, int(branches_per_key))
+        # key -> OrderedDict(conversation_id -> entry)
+        self.entries: OrderedDict[str, OrderedDict[str, dict]] = OrderedDict()
         self.active = set()
+
+    @staticmethod
+    def _revision(account):
+        return hashlib.sha256(json.dumps(
+            [account.cookies, account.device_id, account.web_id],
+            sort_keys=True,
+        ).encode()).hexdigest()
+
+    def _branch_count(self):
+        return sum(len(branches) for branches in self.entries.values())
+
+    def _drop_branch(self, key, conversation_id):
+        branches = self.entries.get(key)
+        if not branches:
+            return
+        branches.pop(conversation_id, None)
+        if not branches:
+            self.entries.pop(key, None)
+
+    def _evict_global(self):
+        while self.entries and self._branch_count() > self.limit:
+            key, branches = next(iter(self.entries.items()))
+            branches.popitem(last=False)
+            if not branches:
+                self.entries.pop(key, None)
 
     def reserve(self, key, account, request, signature):
         if not key or key in self.active:
             return None, False
         self.active.add(key)
-        entry = self.entries.get(key)
-        revision = hashlib.sha256(json.dumps([account.cookies, account.device_id, account.web_id],
-            sort_keys=True).encode()).hexdigest()
-        if entry and entry['expires'] > time.monotonic() and entry['account'] == account.id and entry['revision'] == revision and entry['signature'] == signature:
+        branches = self.entries.get(key)
+        if not branches:
+            return None, True
+        now = time.monotonic()
+        for conversation_id in list(branches):
+            if branches[conversation_id].get('expires', 0) <= now:
+                branches.pop(conversation_id, None)
+        if not branches:
+            self.entries.pop(key, None)
+            return None, True
+        revision = self._revision(account)
+        best = None
+        for conversation_id, entry in branches.items():
+            if (
+                entry.get('account') != account.id
+                or entry.get('revision') != revision
+                or entry.get('signature') != signature
+            ):
+                continue
             count = _match_prefix(entry['groups'], request.messages)
-            if count is not None:
-                return {**entry, 'count': count}, True
-        self.entries.pop(key, None)
+            if count is not None and (best is None or count > best[1]):
+                best = (entry, count, conversation_id)
+        if best is not None:
+            entry, count, conversation_id = best
+            branches.move_to_end(conversation_id)
+            self.entries.move_to_end(key)
+            return {**entry, 'count': count}, True
         return None, True
 
     def save(self, key, account, signature, messages, conversation_id, section_id=''):
         if not key or not conversation_id:
             return
-        revision = hashlib.sha256(json.dumps([account.cookies,account.device_id,account.web_id],sort_keys=True).encode()).hexdigest()
-        self.entries[key] = {'account':account.id, 'revision':revision, 'signature':signature,
-            'groups':history_groups(messages), 'conversation_id':conversation_id,
-            'section_id':section_id, 'expires':time.monotonic()+self.ttl}
+        revision = self._revision(account)
+        branches = self.entries.setdefault(key, OrderedDict())
+        branches[conversation_id] = {
+            'account': account.id,
+            'revision': revision,
+            'signature': signature,
+            'groups': history_groups(messages),
+            'conversation_id': conversation_id,
+            'section_id': section_id,
+            'expires': time.monotonic() + self.ttl,
+        }
+        branches.move_to_end(conversation_id)
+        while len(branches) > self.branches_per_key:
+            branches.popitem(last=False)
         self.entries.move_to_end(key)
-        while len(self.entries) > self.limit:
-            self.entries.popitem(last=False)
+        self._evict_global()
 
-    def release(self, key, *, invalidate=False):
+    def release(self, key, *, invalidate=False, conversation_id=''):
         self.active.discard(key)
-        if invalidate:
+        if not invalidate or not key:
+            return
+        if conversation_id:
+            self._drop_branch(key, conversation_id)
+        else:
             self.entries.pop(key, None)

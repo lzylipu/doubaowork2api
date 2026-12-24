@@ -20,11 +20,19 @@ IGNORED_RESPONSE_INCLUDES = frozenset({
 })
 
 
-def without_client_hints(value: Any) -> Any:
-    """Copy a request before filtering, preserving caller data and real options."""
+def without_client_hints(value: Any, *, keep_prompt_cache_key: bool = False) -> Any:
+    """Copy a request before filtering, preserving caller data and real options.
+
+    ``keep_prompt_cache_key`` is used only by the Chat request model so the
+    key can act as an internal conversation hint.  It remains an excluded
+    field and is never forwarded to upstream.
+    """
     if not isinstance(value, dict):
         return value
-    result = {key: item for key, item in value.items() if key not in IGNORED_REQUEST_PARAMETERS}
+    ignored = IGNORED_REQUEST_PARAMETERS
+    if keep_prompt_cache_key:
+        ignored = ignored - {'prompt_cache_key'}
+    result = {key: item for key, item in value.items() if key not in ignored}
     options = result.get('stream_options')
     if isinstance(options, dict):
         result['stream_options'] = {key: item for key, item in options.items() if key not in IGNORED_STREAM_OPTIONS}

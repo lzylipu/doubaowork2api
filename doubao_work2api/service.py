@@ -43,7 +43,7 @@ from .transport import DirectTransport
 from .tool_bridge import ToolEnvelopeStreamGate, parse_tool_response, unstreamed_remainder
 from .image_inputs import load_image, ImageInput
 from .image_upload import upload_image, ImageUploadError
-from .request_contract import enforce_contract, validate_tool_arguments, estimate_tokens
+from .request_contract import enforce_contract, validate_tool_arguments, estimate_tokens, get_output_limit
 from .output_budget import OutputBudget
 
 # Short same-account backoff for 710022004 (risk-control verify). The official
@@ -96,6 +96,7 @@ class ChatService:
     ) -> dict[str, Any]:
         """Verify one account from its first answer text, then close the stream."""
         request = self.prepare(request)
+        request._probe_mode = True
         target = self.pool.find(account_id)
         recovery = bool(target and target.enabled and target.failure_type == 'needs_verification')
         if recovery:
@@ -534,7 +535,7 @@ class ChatService:
                 return
             except UpstreamAuthError as exc:
                 self.affinity.forget(affinity_key)
-                if emitted:
+                if emitted or request._had_partial_output:
                     raise
                 account.last_error = exc.message
                 account.error_code = exc.code
@@ -547,7 +548,7 @@ class ChatService:
                 last_error = exc
             except UpstreamChallengeError as exc:
                 self.affinity.forget(affinity_key)
-                if emitted:
+                if emitted or request._had_partial_output:
                     raise
                 account.last_error = exc.message
                 account.error_code = exc.code
@@ -567,7 +568,7 @@ class ChatService:
                 raise
             except UpstreamRateLimitError as exc:
                 self.affinity.forget(affinity_key)
-                if emitted:
+                if emitted or request._had_partial_output:
                     raise
                 # 710022002 is a frequency block: wait longer than the generic
                 # cooldown before retrying.
@@ -580,9 +581,22 @@ class ChatService:
                 raise
             except (UpstreamError, OSError) as exc:
                 self.affinity.forget(affinity_key)
-                if emitted:
+                if emitted or request._had_partial_output:
                     raise
-                self.pool.mark_cooldown(account, str(exc), error_code=getattr(exc, "code", "network_error"))
+                code = getattr(exc, "code", "network_error")
+                # Timeouts, truncated streams and transient decoding/network
+                # failures are request-scoped, not account bans. Parking the
+                # only account for 60 seconds turned a retryable interruption
+                # into a wave of 429s and made Hermes/DSH abandon the task.
+                transient = {
+                    'upstream_timeout', 'upstream_incomplete_reply',
+                    'empty_response', 'invalid_upstream_event',
+                    'invalid_upstream_snapshot', 'invalid_upstream_metadata',
+                    'upstream_frame_too_large', 'stream_error',
+                    'upstream_stream_error', 'network_error',
+                }
+                seconds = 0 if code in transient or isinstance(exc, OSError) else min(5, self.pool.cooldown_seconds)
+                self.pool.mark_cooldown(account, str(exc), error_code=code, seconds=seconds)
                 last_error = exc
             finally:
                 await self.pool.release(account)
@@ -623,6 +637,7 @@ class ChatService:
         # the new tool results instead of creating another Doubao chat.
         eligible = self.routing.config['native_sessions'] and not images
         entry, reserved = self.native_sessions.reserve(affinity_key,account,request,signature) if eligible else (None,False)
+        reserved_branch = entry.get('conversation_id', '') if entry else ''
         if eligible:
             request._native_save = None
         request._native_reused = bool(entry)
@@ -642,7 +657,7 @@ class ChatService:
             for attempt, delay in enumerate((0.0, *CHALLENGE_RETRY_DELAYS)):
                 if delay:
                     await asyncio.sleep(delay)
-                parser = UpstreamTextParser()
+                parser = UpstreamTextParser(defer_fallback=not request._probe_mode)
                 conversation_id = entry['conversation_id'] if entry else ''
                 section_id = entry['section_id'] if entry else ''
                 request._official_usage = None
@@ -664,12 +679,37 @@ class ChatService:
                             if isinstance(ack,dict):
                                 conversation_id = ack.get('conversation_id') or conversation_id
                                 section_id = ack.get('section_id') or section_id
-                            if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {3,'3'}:
+                            if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {1, 3, '1', '3'}:
                                 complete = True
                             for kind, text in parser.feed(event):
                                 if text:
                                     emitted = True
                                     yield kind, text
+                            if parser.has_content():
+                                # Buffered fallback still proves upstream
+                                # produced answer text; never retry a
+                                # challenge/error after partial generation.
+                                emitted = True
+                            output_limit = get_output_limit(request)
+                            if (
+                                output_limit is not None
+                                and parser.buffered_content_length() >= output_limit
+                            ):
+                                # The request has a small explicit output cap.
+                                # Commit fallback as soon as the cap is covered
+                                # so the upper layer can close upstream early.
+                                for kind, text in parser.flush_fallback():
+                                    if text:
+                                        emitted = True
+                                        yield kind, text
+                    # Flush buffered fallback channels only after the stream has
+                    # ended. When tts_content existed, finish() is a no-op; when
+                    # it never appeared, this emits the best complete candidate
+                    # once instead of leaking an incomplete early slice.
+                    for kind, text in parser.finish():
+                        if text:
+                            emitted = True
+                            yield kind, text
                     if reserved and complete and conversation_id:
                         # Save only after response conversion succeeds; the
                         # upper layer knows client-visible text and tool calls.
@@ -680,6 +720,14 @@ class ChatService:
                         }
                     break
                 except UpstreamChallengeError as exc:
+                    # Flush any buffered fallback text before surfacing an
+                    # error so a partial answer is not silently lost.
+                    for kind, text in parser.flush_fallback():
+                        if text:
+                            emitted = True
+                            yield kind, text
+                    if parser.has_content():
+                        request._had_partial_output = True
                     if emitted or exc.code != '710022004' or attempt >= len(CHALLENGE_RETRY_DELAYS):
                         raise
                     if conversation_id and not entry:
@@ -695,9 +743,21 @@ class ChatService:
                         payload['option']['need_create_conversation'] = False
                         payload['ext']['sub_conv_firstmet_type'] = '0'
                     continue
+                except Exception:
+                    for kind, text in parser.flush_fallback():
+                        if text:
+                            emitted = True
+                            yield kind, text
+                    if parser.has_content():
+                        request._had_partial_output = True
+                    raise
         finally:
             if reserved:
-                self.native_sessions.release(affinity_key,invalidate=not complete)
+                self.native_sessions.release(
+                    affinity_key,
+                    invalidate=not complete,
+                    conversation_id=reserved_branch,
+                )
 
     def _workspace(self, account: Account) -> Path:
         safe_id = "".join(
@@ -722,7 +782,9 @@ class ChatService:
             model=request.normalized_model,
             stream=request.stream,
             meta={"messages": len(request.messages), "key_id": key_id,
-                  "reasoning_effort": REASONING_LEVELS[resolve_reasoning_effort(request) - 3]},
+                  "reasoning_effort": REASONING_LEVELS[resolve_reasoning_effort(request) - 3],
+                  "output_limit": get_output_limit(request),
+                  "affinity": (self.affinity.key(request) or '')[:12]},
         )
 
     def _log_usage(self, entry: RequestLogEntry | None, request: ChatCompletionRequest,

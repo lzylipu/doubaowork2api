@@ -25,6 +25,8 @@ class ChatCompletionRequest(BaseModel):
     _verification_probe_id: str = PrivateAttr(default='')
     _native_reused: bool = PrivateAttr(default=False)
     _native_save: Any = PrivateAttr(default=None)
+    _probe_mode: bool = PrivateAttr(default=False)
+    _had_partial_output: bool = PrivateAttr(default=False)
 
     model: str = DEFAULT_MODEL_ID
     messages: list[ChatMessage] = Field(min_length=1)
@@ -44,11 +46,14 @@ class ChatCompletionRequest(BaseModel):
     response_format: dict[str, Any] | None = None
     truncation: Literal["disabled", "auto"] = "disabled"
     stream_options: dict[str, Any] | None = None
+    # Captured as an internal session hint only; excluded from model_dump and
+    # never sent to Doubao.
+    prompt_cache_key: str | None = Field(default=None, exclude=True)
 
     @model_validator(mode='before')
     @classmethod
     def ignore_client_hints(cls, value: Any) -> Any:
-        return without_client_hints(value)
+        return without_client_hints(value, keep_prompt_cache_key=True)
 
     @property
     def normalized_model(self) -> str:

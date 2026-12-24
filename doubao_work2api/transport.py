@@ -380,7 +380,11 @@ class DirectTransport:
                 yield parsed
                 if frame_event == 'SSE_REPLY_END' and parsed.get('end_type') in {3,'3'}:
                     return
-                if frame_event == 'SSE_REPLY_END' and parsed.get('end_type') in {2,'2'}:
+                if frame_event == 'SSE_REPLY_END' and parsed.get('end_type') in {1, 2, '1', '2'}:
+                    # end_type 1 (older clients, carries msg_finish_attr.brief)
+                    # and end_type 2 both mark the answer as ended. Allow a
+                    # bounded grace for a following end_type 3 usage frame, but
+                    # do not wait forever on heartbeat-only keepalives.
                     answer_ended_at = asyncio.get_running_loop().time()
                 elif frame_event in {'CHUNK_DELTA','STREAM_CHUNK','STREAM_MSG_NOTIFY','FULL_MSG_NOTIFY'}:
                     answer_ended_at = None

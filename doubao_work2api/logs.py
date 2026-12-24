@@ -90,7 +90,8 @@ class RequestLog:
             return
         value = entry.public_dict()
         value['meta'] = {key:item for key,item in value['meta'].items()
-            if key in {'messages','key_id','reasoning_effort','native_reused','usage_source'}}
+            if key in {'messages','key_id','reasoning_effort','native_reused','usage_source',
+                       'output_limit','affinity'}}
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
             db.execute('INSERT OR REPLACE INTO requests VALUES (?,?,?,?,?,?,?)',
                 (entry.id, entry.started_at, entry.model, entry.account_id,

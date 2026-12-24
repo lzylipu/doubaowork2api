@@ -1,5 +1,21 @@
 # 版本说明
 
+## v1.0.13 · 2026-12-25
+
+- **修复“回答只说一句就被截断”**：豆包工作模式会同时推送三路正文，其中 `STREAM_CHUNK` 的
+  `patch_object=111 / patch_value.tts_content` 才是完整逐帧正文，`CHUNK_DELTA` 与 `text_block` 可能只是缺开头/缺段落的切片。
+  网关现在以 `tts_content` 为主通道实时输出；主通道未出现时先缓存备用切片，流结束后一次性补发最完整候选，不再把残缺切片当成完整回答。
+- 原生会话缓存支持同一亲和键下保留多个分支（默认每键 8 条），按最长历史前缀复用，避免多分支/重试来回覆盖导致反复新建豆包会话；
+  失败时只失效当前分支，不影响同键其他会话。
+- Chat Completions 现在真正使用 `prompt_cache_key`、`session_id`、`conversation_id`、`metadata.conversation_id/session_id`
+  与 `x-conversation-id` 作为会话线索（仅本地使用，不转发上游）；请求日志记录匿名会话哈希与输出上限便于排查。
+- 超时、流不完整、空回答、上游解码/网络抖动等请求级失败不再把账号冷却 60 秒并触发连锁 429；只有明确的限流/验证/登录失效才冷却或停用。
+  已产生部分正文后不再重试或换账号重发，并先刷新已缓存正文避免丢失。
+- 兼容旧版 `SSE_REPLY_END end_type=1`（携带 `msg_finish_attr.brief`）收尾；`end_type=2` 保留短暂用量帧等待窗口。
+- 工具参数 JSON 增加窄范围修复（未转义换行、尾逗号、双重编码字符串），仍拒绝非 JSON/非对象参数；
+  工具协议说明移除容易诱导模型复述的 `Function not found` 字样。
+- 新增 `tests/test_v1_0_13.py`；全量 660 passed, 1 skipped（Windows DPAPI 实机项）。
+
 ## v1.0.12 · 2026-12-24
 
 - 凭据导入不再“假成功”：官网明确返回未登录、上下文解析失败或网络失败时，`complete_context=true` 的导入直接报错；

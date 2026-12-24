@@ -128,10 +128,10 @@ def render_tool_instructions(
         "TOOL CALLING PROTOCOL",
         "The tools below are the only tools you may call. Tool execution is "
         "performed by the caller; never claim that a tool has already run.",
-        "Important: there is NO native function-calling channel here. Do not "
-        "invoke the functions through any built-in or native tool mechanism; "
-        "such calls fail with 'Function not found'. The only supported way to "
-        "call a tool is to write the JSON envelope below as ordinary assistant text.",
+        "Important: there is NO native function-calling channel here. The "
+        "only supported way to call a tool is to write the JSON envelope "
+        "below as ordinary assistant text; do not use a built-in tool-call "
+        "channel or emit a tool-call object by itself.",
         mode,
         parallel_rule,
         "To call tools, write the JSON envelope below as ordinary assistant "
@@ -825,6 +825,7 @@ def _parse_envelope(raw: dict[str, Any]) -> _ToolEnvelope:
 
 
 def _validate_model_calls(calls: list[_FunctionCall]) -> list[_FunctionCall]:
+    validated: list[_FunctionCall] = []
     for call in calls:
         if not _NAME_PATTERN.fullmatch(call.name):
             raise ToolBridgeResponseError(
@@ -834,16 +835,124 @@ def _validate_model_calls(calls: list[_FunctionCall]) -> list[_FunctionCall]:
         try:
             parsed = _loads_limited(call.arguments)
         except (ValueError, RecursionError) as exc:
-            raise ToolBridgeResponseError(
-                f"Arguments for {call.name!r} are not valid JSON.",
-                code="invalid_tool_arguments",
-            ) from exc
+            repaired = _repair_arguments_json(call.arguments)
+            if repaired is None:
+                raise ToolBridgeResponseError(
+                    f"Arguments for {call.name!r} are not valid JSON.",
+                    code="invalid_tool_arguments",
+                ) from exc
+            call = call.model_copy(update={"arguments": repaired})
+            parsed = _loads_limited(repaired)
+        if isinstance(parsed, str):
+            repaired = _repair_arguments_json(call.arguments)
+            if repaired is None:
+                raise ToolBridgeResponseError(
+                    f"Arguments for {call.name!r} must encode a JSON object.",
+                    code="invalid_tool_arguments",
+                )
+            call = call.model_copy(update={"arguments": repaired})
+            parsed = _loads_limited(repaired)
         if not isinstance(parsed, dict):
             raise ToolBridgeResponseError(
                 f"Arguments for {call.name!r} must encode a JSON object.",
                 code="invalid_tool_arguments",
             )
-    return calls
+        validated.append(call)
+    return validated
+
+
+def _sanitize_json_text(value: str) -> str:
+    """Repair narrow, common model-JSON syntax slips without changing data.
+
+    Only trailing commas outside strings and raw control characters inside
+    strings are normalized.  Invalid structure, comments, single quotes and
+    unknown tokens are left untouched so strict validation still rejects them.
+    """
+    output: list[str] = []
+    in_string = False
+    escape = False
+    index = 0
+    while index < len(value):
+        character = value[index]
+        if in_string:
+            if escape:
+                output.append(character)
+                escape = False
+            elif character == "\\":
+                output.append(character)
+                escape = True
+            elif character == '"':
+                output.append(character)
+                in_string = False
+            elif character == "\n":
+                output.append("\\n")
+            elif character == "\r":
+                output.append("\\r")
+            elif character == "\t":
+                output.append("\\t")
+            elif ord(character) < 0x20:
+                output.append(f"\\u{ord(character):04x}")
+            else:
+                output.append(character)
+        else:
+            if character == '"':
+                output.append(character)
+                in_string = True
+            elif character == ",":
+                look = index + 1
+                while look < len(value) and value[look] in " \t\r\n":
+                    look += 1
+                if look < len(value) and value[look] in "}]":
+                    pass
+                else:
+                    output.append(character)
+            else:
+                output.append(character)
+        index += 1
+    return "".join(output)
+
+
+def _repair_arguments_json(value: str) -> str | None:
+    """Repair narrow JSON-object slips in a tool arguments string.
+
+    Returns canonical JSON text for a repaired object, or ``None`` when the
+    value is not a repairable JSON object.  Already valid objects are handled
+    by the caller and keep their original string.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    candidate = value.strip()
+    if candidate.startswith("```") and candidate.endswith("```"):
+        lines = candidate.splitlines()
+        if len(lines) >= 3:
+            candidate = "\n".join(lines[1:-1]).strip()
+    # A model sometimes double-encodes arguments as a JSON string.
+    for _ in range(3):
+        if not candidate.startswith("{"):
+            try:
+                decoded = json.loads(candidate, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
+                decoded = None
+            if isinstance(decoded, str) and decoded.strip():
+                candidate = decoded.strip()
+                continue
+            return None
+        sanitized = _sanitize_json_text(candidate)
+        try:
+            parsed = json.loads(sanitized, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            return None
+        if isinstance(parsed, dict):
+            try:
+                _check_loaded_json(parsed)
+                return _json(parsed)
+            except (TypeError, ValueError, RecursionError):
+                return None
+        if isinstance(parsed, str) and parsed.strip():
+            candidate = parsed.strip()
+            continue
+        return None
+    return None
 
 
 def _decode_tool_envelope(candidate: str) -> dict[str, Any] | None:
@@ -879,13 +988,7 @@ def _decode_tool_envelope(candidate: str) -> dict[str, Any] | None:
 def _repair_explicit_envelope(value: str) -> dict[str, Any] | None:
     if '"type"' not in value or '"tool_calls"' not in value:
         return None
-    repaired = re.sub(
-        r",(?=\s*[}\]])",
-        "",
-        value,
-    )
-    if repaired == value:
-        return None
+    repaired = _sanitize_json_text(value)
     try:
         decoded = json.loads(
             repaired, parse_constant=_reject_json_constant

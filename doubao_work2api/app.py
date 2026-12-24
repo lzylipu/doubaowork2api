@@ -366,9 +366,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     released = True
         return release
 
+    def _chat_conversation_hint(payload: ChatCompletionRequest, request: Request) -> str:
+        metadata = getattr(payload, 'metadata', None)
+        meta_hint = ''
+        if isinstance(metadata, dict):
+            meta_hint = str(metadata.get('conversation_id') or metadata.get('session_id') or '')
+        hint = (
+            request.headers.get('x-conversation-id', '')
+            or getattr(payload, 'prompt_cache_key', '')
+            or payload.session_id
+            or payload.conversation_id
+            or meta_hint
+            or ''
+        )
+        return str(hint).strip()[:512]
+
     @app.post("/v1/chat/completions")
     async def chat_completions(payload: ChatCompletionRequest, request: Request, key: dict = Depends(require_api)):
-        payload._conversation_hint = request.headers.get('x-conversation-id', '')[:512]
+        payload._conversation_hint = _chat_conversation_hint(payload, request)
         payload = prepare_chat(payload, key)
         release = await reserve_key(key)
         options = {
