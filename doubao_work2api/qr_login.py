@@ -110,8 +110,11 @@ class QRLogin:
     async def _get(self, session, url, params=None):
         if not trusted_url(url):
             raise UpstreamError('登录跳转地址无效。', code='qr_invalid_redirect')
+        csrf = next((c.value for c in session.client.cookies.jar
+                     if c.domain.lstrip('.') == 'doubao.com' and c.name in ('passport_csrf_token', 'passport_csrf_token_default')), '')
+        headers = {'X-Tt-Passport-Csrf-Token': csrf} if csrf else None
         try:
-            async with session.client.stream('GET', url, params=params) as response:
+            async with session.client.stream('GET', url, params=params, headers=headers) as response:
                 if not 200 <= response.status_code < 400:
                     raise UpstreamError('官方登录请求失败，请刷新二维码。', code='qr_upstream_error')
                 content, size = [], 0
@@ -178,6 +181,11 @@ class QRLogin:
             data = response.get('data', {})
             if not isinstance(data, dict):
                 raise UpstreamError('官方登录响应格式已变化。', code='qr_upstream_error')
+            error_code = str(data.get('error_code', '0'))
+            if error_code != '0':
+                if error_code == '2156':
+                    return session.public(session_id)
+                raise UpstreamError(f"豆包扫码状态查询失败（{error_code}）：{data.get('description') or '未知错误'}", code='qr_upstream_error')
             status = qr_status(data.get('status'))
             if status == 'confirmed':
                 redirect = data.get('redirect_url')
