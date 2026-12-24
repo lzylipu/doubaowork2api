@@ -56,6 +56,10 @@ class _ToolEnvelope(BaseModel):
 
 
 _ENVELOPE_START = '{"type":"tool_calls","tool_calls":'
+_ENVELOPE_MARKER = '{"type":"tool_calls"'
+_EMBEDDED_ENVELOPE_RE = re.compile(r'\{\s*"type"\s*:\s*"tool_calls"\s*,')
+_DECOY_LINE = re.compile(r'^\s*[,;{}\[\]]+\s*$')
+_DEBRIS_LINE = re.compile(r'^\s*(?:content\s*:\s*null\s*[,;}]?|```(?:json)?)\s*$', re.IGNORECASE)
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MARKDOWN_FENCE = re.compile(
     r"\A\s*```(?:json)?[ \t]*\r?\n.*?\r?\n```\s*\Z",
@@ -215,40 +219,179 @@ def parse_tool_response(
         )
 
     candidate = text.strip()
+    strict = candidate
     if _MARKDOWN_FENCE.fullmatch(candidate):
-        if choice[0] in {"required", "function"}:
-            raise ToolBridgeResponseError(
-                "The model returned a fenced tool-call envelope; fenced "
-                "envelopes are treated as examples, not calls.",
-                code="tool_call_required",
-            )
-        return text, []
-    if not (candidate.startswith("{") or candidate.startswith('"')):
-        if choice[0] in {"required", "function"}:
+        lines = candidate.splitlines()
+        strict = "\n".join(lines[1:-1]).strip()
+    raw = _decode_tool_envelope(strict) if strict else None
+    if isinstance(raw, dict) and raw.get("type") == "tool_calls":
+        envelope = _parse_envelope(raw)
+        calls = _finalize_calls(envelope.tool_calls, choice, parallel, normalized)
+        return envelope.content, calls
+
+    embedded = _extract_embedded_envelopes(text)
+    if embedded:
+        raws, spans = embedded
+        calls: list[_FunctionCall] = []
+        seen: set[tuple[str, str]] = set()
+        for raw in raws:
+            envelope = _parse_envelope(raw)
+            for call in _validate_model_calls(envelope.tool_calls):
+                key = (call.name, call.arguments)
+                if key in seen:
+                    continue
+                seen.add(key)
+                calls.append(call)
+        result = _build_tool_calls(calls, choice, parallel, normalized)
+        content = _clean_embedded_content(text, spans)
+        return content, result
+
+    if choice[0] in {"required", "function"}:
+        if not (candidate.startswith("{") or candidate.startswith('"')):
             raise ToolBridgeResponseError(
                 "The model did not return the required tool-call envelope.",
                 code="tool_call_required",
             )
-        return text, []
+        raise ToolBridgeResponseError(
+            "The model returned malformed tool-call JSON.",
+            code="invalid_tool_response",
+        )
+    return text, []
 
-    raw = _decode_tool_envelope(candidate)
-    if raw is None:
-        if choice[0] in {"required", "function"}:
-            raise ToolBridgeResponseError(
-                "The model returned malformed tool-call JSON.",
-                code="invalid_tool_response",
-            )
-        return text, []
-    if not isinstance(raw, dict) or raw.get("type") != "tool_calls":
-        if choice[0] in {"required", "function"}:
-            raise ToolBridgeResponseError(
-                "The model did not return the required tool-call envelope.",
-                code="tool_call_required",
-            )
-        return text, []
 
-    envelope = _parse_envelope(raw)
-    calls = _validate_model_calls(envelope.tool_calls)
+def _extract_embedded_envelopes(
+    text: str,
+) -> tuple[list[dict[str, Any]], list[tuple[int, int]]] | None:
+    """Find one or more tool-call envelopes mixed into ordinary prose."""
+    raws: list[dict[str, Any]] = []
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for match in _EMBEDDED_ENVELOPE_RE.finditer(text):
+        if match.start() < position:
+            continue
+        decoded = _decode_object_at(text, match.start())
+        if decoded is None:
+            continue
+        obj, end = decoded
+        if not isinstance(obj, dict) or obj.get("type") != "tool_calls":
+            continue
+        raw_calls = obj.get("tool_calls")
+        if (
+            not isinstance(raw_calls, list)
+            or not raw_calls
+            or not all(
+                isinstance(call, dict) and isinstance(call.get("name"), str)
+                for call in raw_calls
+            )
+        ):
+            continue
+        raws.append(obj)
+        spans.append((match.start(), end))
+        position = end
+    if not raws:
+        return None
+    return raws, spans
+
+
+def _decode_object_at(text: str, start: int) -> tuple[Any, int] | None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                chunk = text[start : index + 1]
+                try:
+                    value = json.loads(
+                        chunk, parse_constant=_reject_json_constant
+                    )
+                except (ValueError, RecursionError):
+                    value = _repair_explicit_envelope(chunk)
+                    if value is None:
+                        return None
+                return value, index + 1
+    return None
+
+
+def _clean_embedded_content(
+    text: str, spans: list[tuple[int, int]]
+) -> str | None:
+    parts: list[str] = []
+    last = 0
+    for start, end in spans:
+        parts.append(text[last:start])
+        last = end
+    parts.append(text[last:])
+    residual = "".join(parts)
+    lines: list[str] = []
+    for line in residual.splitlines():
+        stripped = line.strip()
+        if _DEBRIS_LINE.fullmatch(stripped) or _DECOY_LINE.fullmatch(
+            stripped
+        ):
+            continue
+        lines.append(line.rstrip())
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return cleaned or None
+
+
+def unstreamed_remainder(streamed: str, full: str) -> str:
+    """Return the part of ``full`` the client has not seen yet.
+
+    Whitespace runs may collapse while cleaning embedded envelopes, so the
+    comparison tolerates different whitespace lengths.
+    """
+    if not full:
+        return ""
+    if not streamed.strip():
+        return full
+    i = j = 0
+    while i < len(streamed) and j < len(full):
+        if streamed[i] == full[j]:
+            i += 1
+            j += 1
+        elif streamed[i].isspace() and full[j].isspace():
+            while i < len(streamed) and streamed[i].isspace():
+                i += 1
+            while j < len(full) and full[j].isspace():
+                j += 1
+        else:
+            return ""
+    if i < len(streamed):
+        return ""
+    return full[j:]
+
+
+def _finalize_calls(
+    raw_calls: list[_FunctionCall],
+    choice: tuple[str, str | None],
+    parallel: bool,
+    normalized: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    calls = _validate_model_calls(raw_calls)
+    return _build_tool_calls(calls, choice, parallel, normalized)
+
+
+def _build_tool_calls(
+    calls: list[_FunctionCall],
+    choice: tuple[str, str | None],
+    parallel: bool,
+    normalized: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     if not calls:
         raise ToolBridgeResponseError(
             "A tool-call envelope must contain at least one call.",
@@ -292,7 +435,64 @@ def parse_tool_response(
                 },
             }
         )
-    return envelope.content, result
+    return result
+
+
+class ToolEnvelopeStreamGate:
+    """Hold back only text that may begin a tool-call envelope.
+
+    Ordinary answer text streams immediately; prose that starts an envelope
+    marker (or a fenced block that could contain one) is buffered until the
+    stream ends so raw JSON is never shown to the client.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = ""
+
+    def feed(self, chunk: str) -> str:
+        self.buffer += chunk
+        out: list[str] = []
+        while self.buffer:
+            if self.buffer.startswith(("{", "`")):
+                if _could_start_envelope(self.buffer):
+                    break
+                out.append(self.buffer[0])
+                self.buffer = self.buffer[1:]
+                continue
+            index = self._next_marker_start(self.buffer)
+            if index == -1:
+                out.append(self.buffer)
+                self.buffer = ""
+                break
+            if index > 0:
+                out.append(self.buffer[:index])
+                self.buffer = self.buffer[index:]
+                continue
+            out.append(self.buffer[0])
+            self.buffer = self.buffer[1:]
+        return "".join(out)
+
+    def flush(self) -> str:
+        rest = self.buffer
+        self.buffer = ""
+        return rest
+
+    @staticmethod
+    def _next_marker_start(buffer: str) -> int:
+        positions = [p for p in (buffer.find("{"), buffer.find("`")) if p != -1]
+        return min(positions) if positions else -1
+
+
+def _could_start_envelope(buffer: str) -> bool:
+    if buffer.startswith("`"):
+        return buffer.startswith("```") or "```".startswith(buffer)
+    normalized = re.sub(r"\s+", "", buffer)
+    if not normalized.startswith("{"):
+        return buffer.lstrip().startswith("{")
+    return (
+        _ENVELOPE_MARKER.startswith(normalized)
+        or normalized.startswith(_ENVELOPE_MARKER)
+    )
 
 
 def _normalize_tools(tools: Any) -> list[dict[str, Any]]:

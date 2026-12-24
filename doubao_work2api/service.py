@@ -37,7 +37,7 @@ from .protocol import (
     resolve_reasoning_effort,
 )
 from .transport import DirectTransport
-from .tool_bridge import parse_tool_response
+from .tool_bridge import ToolEnvelopeStreamGate, parse_tool_response, unstreamed_remainder
 from .image_inputs import load_image, ImageInput
 from .image_upload import upload_image, ImageUploadError
 from .request_contract import enforce_contract, validate_tool_arguments, estimate_tokens
@@ -244,8 +244,9 @@ class ChatService:
     ) -> AsyncIterator[tuple[str, Any]]:
         """Use one response conversion path for JSON and SSE clients.
 
-        Tool responses must be complete before validation. Ordinary text remains
-        incremental; tool-enabled requests buffer only their answer text.
+        Ordinary text streams incrementally. Tool-enabled requests stream the
+        prose part immediately and only hold back text that may begin a
+        tool-call envelope, so envelopes can still be validated as a whole.
         """
         tools = getattr(request, "tools", None)
         tool_choice = getattr(request, "tool_choice", None)
@@ -253,11 +254,36 @@ class ChatService:
         structured = bridge_enabled or bool(request.response_format and request.response_format.get("type") != "text")
         budget = OutputBudget(request)
         buffered: list[str] = []
+        raw_parts: list[str] = []
+        emitted_parts: list[str] = []
+        gate = ToolEnvelopeStreamGate() if bridge_enabled else None
         has_answer = False
+        calls: list[dict[str, Any]] = []
+        content: str | None = None
         async with aclosing(self._fragments_with_retry(request, log_entry, allowed_ids)) as fragments:
             async for kind, text in fragments:
                 if kind == "content" and text:
                     has_answer = True
+                if bridge_enabled:
+                    if kind == "content":
+                        raw_parts.append(text)
+                        safe = gate.feed(text)
+                        if safe:
+                            emitted_parts.append(safe)
+                            visible = budget.feed(kind, safe)
+                            if visible:
+                                yield kind, visible
+                            if budget.finished:
+                                yield "finish", budget.finish_reason
+                                return
+                    else:
+                        visible = budget.feed(kind, text)
+                        if visible:
+                            yield kind, visible
+                        if budget.finished:
+                            yield "finish", budget.finish_reason
+                            return
+                    continue
                 if structured and kind == "content":
                     buffered.append(text)
                 else:
@@ -267,18 +293,17 @@ class ChatService:
                     if budget.finished:
                         yield "finish", budget.finish_reason
                         return
-        calls: list[dict[str, Any]] = []
-        if structured:
-            raw = "".join(buffered)
-            if bridge_enabled:
-                content, calls = parse_tool_response(raw, tools, tool_choice, request.parallel_tool_calls)
-                validate_tool_arguments(calls, tools)
-            else:
-                content = raw
+        if bridge_enabled:
+            raw = "".join(raw_parts)
+            content, calls = parse_tool_response(raw, tools, tool_choice, request.parallel_tool_calls)
+            validate_tool_arguments(calls, tools)
             if not calls:
                 content = enforce_contract(content or "", request)
-            if content:
-                visible = budget.feed("content", content) + budget.flush()
+            emitted = "".join(emitted_parts)
+            text_out = content or ""
+            residual = unstreamed_remainder(emitted, text_out)
+            if residual:
+                visible = budget.feed("content", residual) + budget.flush()
                 if visible:
                     if request.response_format and budget.finish_reason != "length":
                         visible = enforce_contract(visible, request)
@@ -290,7 +315,17 @@ class ChatService:
                     return
                 if not budget.finished:
                     yield "tool_calls", calls
-            has_answer = bool(content or calls)
+            has_answer = bool(text_out or calls)
+        elif structured:
+            raw = "".join(buffered)
+            content = enforce_contract(raw or "", request)
+            if content:
+                visible = budget.feed("content", content) + budget.flush()
+                if visible:
+                    if request.response_format and budget.finish_reason != "length":
+                        visible = enforce_contract(visible, request)
+                    yield "content", visible
+            has_answer = bool(content)
         else:
             tail = budget.flush()
             if tail:

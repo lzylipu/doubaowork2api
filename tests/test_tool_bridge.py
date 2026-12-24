@@ -122,17 +122,47 @@ def test_parse_accepts_complete_text_after_chunking() -> None:
     assert calls[0]["function"]["name"] == "weather"
 
 
-def test_parse_json_fence_and_rejects_surrounding_prose() -> None:
+def test_parse_json_fence_and_recovers_surrounding_prose() -> None:
     text = envelope(("clock", {"zone": "UTC"}))
     fenced = f"```json\n{text}\n```"
-    assert parse_tool_response(fenced, TOOLS) == (fenced, [])
-    with pytest.raises(ToolBridgeResponseError) as raised:
-        parse_tool_response(fenced, TOOLS, "required")
-    assert raised.value.code == "tool_call_required"
-    assert parse_tool_response(f"Here is the call:\n{text}", TOOLS) == (
-        f"Here is the call:\n{text}",
-        [],
-    )
+    content, calls = parse_tool_response(fenced, TOOLS)
+    assert content is None
+    assert calls[0]["function"]["name"] == "clock"
+    content, calls = parse_tool_response(fenced, TOOLS, "required")
+    assert calls[0]["function"]["name"] == "clock"
+    content, calls = parse_tool_response(f"Here is the call:\n{text}", TOOLS)
+    assert content == "Here is the call:"
+    assert calls[0]["function"]["name"] == "clock"
+
+
+def test_parse_dedupes_repeated_embedded_envelopes_and_keeps_prose() -> None:
+    first = envelope(("weather", {"city": "上海"}))
+    second = envelope(("clock", {"zone": "UTC"}))
+    text = f"我先查一下。\n\n{first}\n\n{first}\n{second}\ncontent:null\n\n马上回来。"
+    content, calls = parse_tool_response(text, TOOLS)
+    assert content == "我先查一下。\n\n马上回来。"
+    assert [call["function"]["name"] for call in calls] == ["weather", "clock"]
+
+
+def test_stream_gate_streams_prose_and_holds_envelope() -> None:
+    from doubao_work2api.tool_bridge import ToolEnvelopeStreamGate
+
+    gate = ToolEnvelopeStreamGate()
+    text = '先说结论：可以。\n{"type":"tool_calls","tool_calls":[{"name":"weather","arguments":"{\\"city\\":\\"上海\\"}"}],"content":null}'
+    out = []
+    for index in range(0, len(text), 3):
+        out.append(gate.feed(text[index : index + 3]))
+    out.append(gate.flush())
+    joined = "".join(out)
+    assert joined.startswith("先说结论：可以。")
+    assert '{"type":"tool_calls"' in joined
+    # Nothing containing the marker may leak before the buffer completes.
+    progressive = []
+    gate = ToolEnvelopeStreamGate()
+    for index in range(0, len(text), 1):
+        progressive.append(gate.feed(text[index]))
+        assert 'tool_calls' not in "".join(progressive)
+    assert '{"type":"tool_calls"' in "".join(progressive) + gate.flush()
 
 
 def test_parse_does_not_mistake_ordinary_json_or_code_for_a_call() -> None:
