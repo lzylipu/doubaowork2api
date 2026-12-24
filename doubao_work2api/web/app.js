@@ -184,7 +184,6 @@ function resetSession(message = "") {
   ["#passwordForm", "#keyForm", "#accountForm", "#importForm", "#runtimeForm"].forEach((id) => $(id).reset());
   $("#accountList").replaceChildren();
   $("#keyList").replaceChildren();
-  $("#importJson").value = "";
   $("#autoRefreshButton").setAttribute("aria-pressed", "false");
   $("#autoRefreshButton").textContent = "自动刷新 关";
   showLogin(message);
@@ -359,6 +358,15 @@ function renderCatalogTable() {
     : `<tr><td colspan="9" class="table-empty">${models.length ? "没有符合当前条件的模型，请调整搜索词或清除筛选。" : "暂无模型数据，请刷新模型清单。"}</td></tr>`;
 }
 
+async function copyText(text, successMessage) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(successMessage);
+  } catch {
+    showToast("无法自动复制，请手动选中复制。");
+  }
+}
+
 async function copyModelId(button) {
   button.disabled = true;
   try {
@@ -406,6 +414,7 @@ function renderAccounts() {
         <td data-label="最近错误">${account.error_code ? `<span class="code-pill">code: ${escapeHtml(account.error_code)}</span>` : ""}${renderErrorDetails(account.last_error)}</td>
         <td data-label="官方额度 / 签到"><div class="benefit-summary">${benefitSummary(account)}</div></td>
         <td data-label="操作" class="table-actions"><div class="account-actions">
+          <button class="button ghost small" data-action="update-cookie" data-id="${escapeHtml(account.id)}">更新 Cookie</button>
           <button class="button ghost small" data-action="edit-account" data-id="${escapeHtml(account.id)}">编辑信息</button>
           <button type="button" class="button ghost small" data-action="account-quota" data-id="${escapeHtml(account.id)}">额度</button>
           <button type="button" class="button ghost small" data-action="account-checkin" data-id="${escapeHtml(account.id)}">签到</button>
@@ -607,6 +616,7 @@ function parseAccountImportFile(text) {
   catch { throw new Error("文件不是有效的 JSON。"); }
   if (Array.isArray(parsed)) return parsed;
   if (parsed && typeof parsed === "object" && Array.isArray(parsed.accounts)) return parsed.accounts;
+  if (parsed && typeof parsed === "object" && parsed.account && typeof parsed.account === "object" && !parsed.cookies) return [parsed.account];
   if (parsed && typeof parsed === "object") return [parsed];
   throw new Error("文件必须包含账号对象、账号数组或 accounts 数组。");
 }
@@ -617,11 +627,15 @@ function accountImportDocuments(document) {
     try { value = JSON.parse(value); }
     catch { throw new Error("账号 JSON 格式无效，请检查引号和逗号。"); }
   }
-  if (value && !Array.isArray(value) && typeof value === "object" && "accounts" in value) {
-    if (!Array.isArray(value.accounts)) {
-      throw new Error("导出文件的 accounts 字段必须是账号数组。");
+  if (value && !Array.isArray(value) && typeof value === "object") {
+    if ("accounts" in value) {
+      if (!Array.isArray(value.accounts)) {
+        throw new Error("导出文件的 accounts 字段必须是账号数组。");
+      }
+      value = value.accounts;
+    } else if (value.account && typeof value.account === "object") {
+      value = value.account;
     }
-    value = value.accounts;
   }
   const accounts = Array.isArray(value) ? value : [value];
   if (!accounts.length) throw new Error("没有提供账号。");
@@ -647,15 +661,63 @@ async function scanOffline(button) {
   }
 }
 
+function importRowTemplate() {
+  return `
+    <div class="import-row" data-import-row>
+      <div class="import-row-head"><span data-row-label>账号 1</span><button type="button" class="button ghost small" data-action="remove-import-row">删除</button></div>
+      <label class="field"><span>Cookie <em class="required-mark">*</em></span><textarea data-field="cookie" rows="3" spellcheck="false" required placeholder="直接粘贴完整 Cookie 字符串（a=1; b=2; …），不限长度"></textarea></label>
+      <div class="field-grid">
+        <label class="field"><span>名称（可选）</span><input data-field="name" maxlength="128" placeholder="留空自动获取豆包昵称"></label>
+        <label class="field"><span>备注（可选）</span><input data-field="remark" maxlength="512"></label>
+        <label class="field"><span>账号 ID（可选）</span><input data-field="id" maxlength="200" spellcheck="false" placeholder="留空自动生成"></label>
+      </div>
+      <details class="field-details"><summary>更多（可选）</summary>
+        <div class="field-grid field-grid-top">
+          <label class="field"><span>设备 ID（device_id）</span><input data-field="device_id" maxlength="200" spellcheck="false"></label>
+          <label class="field"><span>web_id</span><input data-field="web_id" maxlength="200" spellcheck="false"></label>
+          <label class="field"><span>设备名（device_name）</span><input data-field="device_name" maxlength="128" spellcheck="false"></label>
+          <label class="field"><span>User-Agent</span><input data-field="user_agent" maxlength="512" spellcheck="false"></label>
+        </div>
+      </details>
+    </div>`;
+}
+
+function renumberImportRows() {
+  [...document.querySelectorAll("#importRows [data-import-row]")].forEach((row, index) => {
+    const label = row.querySelector("[data-row-label]");
+    if (label) label.textContent = `账号 ${index + 1}`;
+  });
+}
+
+function addImportRow() {
+  $("#importRows").insertAdjacentHTML("beforeend", importRowTemplate());
+  renumberImportRows();
+}
+
 function openImport() {
-  $("#importJson").value = "";
-  $("#importFiles").value = "";
+  $("#importRows").replaceChildren();
+  addImportRow();
   $("#importError").hidden = true;
   $("#importDialog").showModal();
+  const first = $("#importRows textarea[data-field=\"cookie\"]");
+  if (first) first.focus();
 }
 
 function closeImport() {
   $("#importDialog").close();
+}
+
+function openCookieDialog(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return;
+  state.cookieAccountId = id;
+  $("#cookieAccountInfo").textContent = `${account.name || account.id} · ${account.id}`;
+  $("#cookieValue").value = "";
+  $("#cookieDeviceId").value = "";
+  $("#cookieWebId").value = "";
+  feedback("#cookieFeedback");
+  $("#cookieDialog").showModal();
+  $("#cookieValue").focus();
 }
 
 $("#loginForm").addEventListener("submit", async (event) => {
@@ -736,9 +798,19 @@ document.addEventListener("click", (event) => {
   if (action === 'older-history') withButton(target,'加载中…',()=>loadHistoryLogs(state.historyOffset+200));
   if (action === 'newer-history') withButton(target,'加载中…',()=>loadHistoryLogs(Math.max(0,state.historyOffset-200)));
   if (action === "copy-model-id") copyModelId(target);
+  if (action === "copy-base-url") copyText(`${location.origin}/v1`, "Base URL 已复制");
+  if (action === "copy-model") copyText($("#defaultModel").textContent, "模型 ID 已复制");
   if (action === "clear-model-filter") { state.catalogQuery = ""; $("#catalogSearch").value = ""; renderCatalogTable(); }
   if (action === "logout") logout();
   if (action === "open-import") openImport();
+  if (action === "add-import-row") addImportRow();
+  if (action === "remove-import-row") {
+    const row = target.closest("[data-import-row]");
+    if (row) row.remove();
+    if (!$("#importRows [data-import-row]")) addImportRow();
+    renumberImportRows();
+  }
+  if (action === "update-cookie") openCookieDialog(target.dataset.id);
   if (action === "scan-offline") scanOffline(target);
   if (action === "close-import") closeImport();
   if (action === "toggle-account") toggleAccount(target.dataset.id, target.dataset.enabled === "true", target);
@@ -755,15 +827,28 @@ document.addEventListener("click", (event) => {
 
 $("#importForm").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const button = event.submitter;
+  const button = event.submitter || $("#importForm").querySelector('[type="submit"]');
   button.disabled = true;
   $("#importError").hidden = true;
   try {
-    const document = JSON.parse($("#importJson").value);
-    const result = await importAccounts(document);
+    const documents = [];
+    const rows = [...document.querySelectorAll("#importRows [data-import-row]")];
+    rows.forEach((row, index) => {
+      const value = (field) => (row.querySelector(`[data-field="${field}"]`)?.value || "").trim();
+      const cookie = value("cookie");
+      if (!cookie) throw new Error(`账号 ${index + 1} 缺少 Cookie，请粘贴完整 Cookie 字符串。`);
+      const document = { cookie };
+      for (const field of ["id", "name", "remark", "device_id", "web_id", "device_name", "user_agent"]) {
+        const text = value(field);
+        if (text) document[field] = text;
+      }
+      documents.push(document);
+    });
+    if (!documents.length) throw new Error("请至少填写一个账号。");
+    const result = await importAccounts(documents);
     closeImport();
     await refresh({ silent: true });
-    showToast(`已导入 ${result.imported.length} 个账号`);
+    showToast(`已导入 ${result.created} 个，更新 ${result.updated} 个账号`);
   } catch (error) {
     $("#importError").hidden = false;
     $("#importError").textContent = error.message;
@@ -772,20 +857,41 @@ $("#importForm").addEventListener("submit", async (event) => {
   }
 });
 
-$("#importFiles").addEventListener("change", async (event) => {
+$("#importFile").addEventListener("change", async (event) => {
   const files = [...event.target.files];
   if (!files.length) return;
+  $("#importError").hidden = true;
   try {
     const documents = [];
     for (const file of files) {
       documents.push(...parseAccountImportFile(await file.text()));
     }
-    $("#importJson").value = JSON.stringify(documents.length === 1 ? documents[0] : documents, null, 2);
-    $("#importError").hidden = true;
+    const result = await importAccounts(documents);
+    closeImport();
+    await refresh({ silent: true });
+    showToast(`已导入 ${result.created} 个，更新 ${result.updated} 个账号`);
   } catch (error) {
     $("#importError").hidden = false;
-    $("#importError").textContent = `文件解析失败：${error.message}`;
+    $("#importError").textContent = error.message;
+  } finally {
+    event.target.value = "";
   }
+});
+
+bindForm("#cookieForm", "#cookieFeedback", async () => {
+  const cookie = $("#cookieValue").value.trim();
+  if (!cookie) throw new Error("请粘贴新的 Cookie。");
+  const payload = { cookie };
+  const deviceId = $("#cookieDeviceId").value.trim();
+  const webId = $("#cookieWebId").value.trim();
+  if (deviceId) payload.device_id = deviceId;
+  if (webId) payload.web_id = webId;
+  const result = await api(`/admin/accounts/${encodeURIComponent(state.cookieAccountId)}/cookie`, {
+    method: "POST", body: JSON.stringify(payload),
+  });
+  $("#cookieDialog").close();
+  await refresh({ silent: true });
+  showToast(`Cookie 已更新（${result.cookie_count} 个 Cookie）`);
 });
 
 async function boot() {

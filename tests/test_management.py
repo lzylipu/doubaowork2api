@@ -241,6 +241,36 @@ def test_deleted_bound_account_does_not_broaden_key_access(tmp_path):
         assert app.state.pool.find("two").in_flight == 0
 
 
+def test_cookie_string_import_and_cookie_update(tmp_path):
+    app = create_app(configured(tmp_path))
+    with TestClient(app) as client:
+        login(client)
+        result = client.post("/admin/accounts/import", json={"accounts": [
+            {"cookie": "sessionid=first; aid=123", "name": "主号", "remark": "备用"},
+        ]})
+        assert result.status_code == 200 and result.json()["created"] == 1
+        account_id = result.json()["imported"][0]
+        account = app.state.pool.find(account_id)
+        assert account.name == "主号" and account.remark == "备用"
+        assert account.cookies == {"sessionid": "first", "aid": "123"}
+        account.last_error = "旧错误"
+        account.error_code = "710022004"
+        response = client.post(
+            f"/admin/accounts/{account_id}/cookie",
+            json={"cookie": "sessionid=second; aid=456; s_v_web_id=verify_new", "device_id": "d1", "web_id": "w1"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is True and body["cookie_count"] == 3
+        assert account.cookies == {"sessionid": "second", "aid": "456", "s_v_web_id": "verify_new"}
+        assert account.fingerprint == "verify_new"
+        assert account.name == "主号" and account.remark == "备用"
+        assert account.device_id == "d1" and account.web_id == "w1"
+        assert account.error_code == "" and account.last_error == ""
+        assert client.post("/admin/accounts/missing/cookie", json={"cookie": "sessionid=x"}).status_code == 404
+        assert client.post(f"/admin/accounts/{account_id}/cookie", json={"cookie": ""}).status_code == 422
+
+
 def test_import_rejects_updating_busy_credentials(tmp_path):
     app = create_app(configured(tmp_path))
     with TestClient(app) as client:

@@ -249,6 +249,15 @@ def parse_tool_response(
         content = _clean_embedded_content(text, spans)
         return content, result
 
+    if _looks_like_tool_envelope(text):
+        # The model wrote a tool-call envelope that could not be decoded
+        # (truncated output, alternate shape, ...). Never leak raw envelope
+        # JSON to the user; surface a retryable gateway error instead.
+        raise ToolBridgeResponseError(
+            "The model returned an incomplete or malformed tool-call envelope.",
+            code="invalid_tool_response",
+        )
+
     if choice[0] in {"required", "function"}:
         if not (candidate.startswith("{") or candidate.startswith('"')):
             raise ToolBridgeResponseError(
@@ -260,6 +269,19 @@ def parse_tool_response(
             code="invalid_tool_response",
         )
     return text, []
+
+
+def _looks_like_model_call(call: Any) -> bool:
+    if not isinstance(call, dict):
+        return False
+    if isinstance(call.get("name"), str):
+        return True
+    function = call.get("function")
+    return isinstance(function, dict) and isinstance(function.get("name"), str)
+
+
+def _looks_like_tool_envelope(text: str) -> bool:
+    return bool(_EMBEDDED_ENVELOPE_RE.search(text))
 
 
 def _extract_embedded_envelopes(
@@ -282,10 +304,7 @@ def _extract_embedded_envelopes(
         if (
             not isinstance(raw_calls, list)
             or not raw_calls
-            or not all(
-                isinstance(call, dict) and isinstance(call.get("name"), str)
-                for call in raw_calls
-            )
+            or not all(_looks_like_model_call(call) for call in raw_calls)
         ):
             continue
         raws.append(obj)
@@ -742,38 +761,60 @@ def _parse_envelope(raw: dict[str, Any]) -> _ToolEnvelope:
             f"The model returned more than {_MAX_PARALLEL_CALLS} tool calls.",
             code="too_many_tool_calls",
         )
+    normalized_calls: list[dict[str, Any]] = []
     for call in calls:
-        if (
-            not isinstance(call, dict)
-            or "name" not in call
-            or not set(call) <= {"name", "arguments"}
-        ):
+        if not isinstance(call, dict):
             raise ToolBridgeResponseError(
-                "Each tool call must contain exactly name and arguments.",
+                "Each tool call must be an object.",
                 code="invalid_tool_response",
             )
-        if not isinstance(call.get("name"), str):
+        if "function" in call:
+            function = call.get("function")
+            if (
+                not isinstance(function, dict)
+                or not set(call) <= {"id", "type", "function"}
+                or call.get("type") not in {None, "function"}
+                or "name" not in function
+                or not set(function) <= {"name", "arguments"}
+            ):
+                raise ToolBridgeResponseError(
+                    "Each tool call must contain a name and arguments.",
+                    code="invalid_tool_response",
+                )
+            name, arguments = function.get("name"), function.get("arguments")
+        else:
+            if (
+                "name" not in call
+                or not set(call) <= {"id", "name", "arguments"}
+            ):
+                raise ToolBridgeResponseError(
+                    "Each tool call must contain exactly name and arguments.",
+                    code="invalid_tool_response",
+                )
+            name, arguments = call.get("name"), call.get("arguments")
+        if not isinstance(name, str):
             raise ToolBridgeResponseError(
                 "Each tool call name must be a string.",
                 code="invalid_tool_response",
             )
-        arguments = call.get("arguments")
         if isinstance(arguments, dict):
             try:
                 _check_loaded_json(arguments)
-                call["arguments"] = _json(arguments)
+                arguments = _json(arguments)
             except (TypeError, ValueError, RecursionError) as exc:
                 raise ToolBridgeResponseError(
                     "Tool call arguments must be JSON-safe object data.",
                     code="invalid_tool_response",
                 ) from exc
-        elif arguments is None and "arguments" in call:
-            call["arguments"] = "{}"
+        elif arguments is None:
+            arguments = "{}"
         elif not isinstance(arguments, str):
             raise ToolBridgeResponseError(
                 "Each tool call arguments value must be a string or object.",
                 code="invalid_tool_response",
             )
+        normalized_calls.append({"name": name, "arguments": arguments})
+    raw = {**raw, "tool_calls": normalized_calls}
     try:
         return _ToolEnvelope.model_validate(raw)
     except ValidationError as exc:
@@ -862,7 +903,7 @@ def _normalize_response_envelope(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(calls, list):
         return normalized
     for call in calls:
-        if not isinstance(call, dict):
+        if not isinstance(call, dict) or isinstance(call.get("function"), dict):
             continue
         arguments = call.get("arguments")
         if isinstance(arguments, dict):

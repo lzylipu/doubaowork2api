@@ -76,7 +76,10 @@ def web_context(html: str) -> dict:
         app_id, version = str(data['aid']), data['pc_version']
         if not web_id.isdigit() or not app_id.isdigit() or not isinstance(version, str) or not version:
             raise ValueError()
-        return {'device_id': web_id, 'web_id': web_id, 'app_id': app_id,
+        # web_id is the official web session id; device_id is a separate value
+        # (browser localStorage / installed client). Callers keep an existing
+        # device_id and only fall back to web_id for brand-new accounts.
+        return {'web_id': web_id, 'app_id': app_id,
                 'client_version': version[:100], 'client_profile': 'web'}
     except (ValueError, KeyError, TypeError):
         raise UpstreamError('官网未返回完整设备上下文，请重新扫码或导入桌面账号。', code='web_context_missing') from None
@@ -219,7 +222,8 @@ class QRLogin:
                     raise UpstreamError('扫码已确认，但登录凭证尚未就绪，请重试。', code='qr_credentials_missing')
                 identity_id = uid + ':' + str(user.get('passport_enterprise_user_type') or '0')
                 account = await self.pool.upsert({'id': 'doubao-' + hashlib.sha256(identity_id.encode()).hexdigest()[:24],
-                    'identity_id': identity_id, 'cookies': cookies, **context,
+                    'identity_id': identity_id, 'cookies': cookies,
+                    'device_id': context['web_id'], **context,
                     'name': str(user.get('name') or '扫码账号')[:128], 'user_agent': USER_AGENT,
                     'fingerprint': cookies.get('s_v_web_id', '')})
                 session.account_id = account.id

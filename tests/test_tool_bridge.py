@@ -9,6 +9,7 @@ from doubao_work2api.models import ChatMessage
 from doubao_work2api.tool_bridge import (
     ToolBridgeRequestError,
     ToolBridgeResponseError,
+    ToolEnvelopeStreamGate,
     parse_tool_response,
     render_tool_history,
     render_tool_instructions,
@@ -441,10 +442,10 @@ def test_parse_rejects_python_literals_and_broken_argument_json() -> None:
         '{"type":"tool_calls","tool_calls":'
         "[{'name':'weather','arguments':{'city':'Shanghai'}}]}"
     )
-    assert parse_tool_response(python_literal, TOOLS) == (
-        python_literal,
-        [],
-    )
+    with pytest.raises(ToolBridgeResponseError) as raised:
+        parse_tool_response(python_literal, TOOLS)
+    assert raised.value.code == "invalid_tool_response"
+    assert raised.value.status_code == 502
 
     broken = json.dumps(
         {
@@ -543,3 +544,44 @@ def test_render_history_missing_empty_arguments_become_object_string() -> None:
     history = render_tool_history(assistant)
     assert history is not None
     assert json.loads(history)["tool_calls"][0]["function"]["arguments"] == "{}"
+
+
+def test_parse_accepts_openai_style_calls_inside_envelope() -> None:
+    text = json.dumps({
+        "type": "tool_calls",
+        "tool_calls": [{
+            "id": "call_001", "type": "function",
+            "function": {"name": "weather", "arguments": '{"city":"Shanghai"}'},
+        }],
+        "content": None,
+    })
+    content, calls = parse_tool_response(text, TOOLS)
+    assert content is None
+    assert [call["function"]["name"] for call in calls] == ["weather"]
+    assert calls[0]["function"]["arguments"] == '{"city":"Shanghai"}'
+
+
+def test_parse_recovers_openai_style_envelope_embedded_in_prose() -> None:
+    prose = "工具通道已经恢复，这次先把结果做好。"
+    envelope_text = json.dumps({
+        "type": "tool_calls",
+        "tool_calls": [{
+            "id": "call_p1", "type": "function",
+            "function": {"name": "weather", "arguments": '{"city":"Shanghai"}'},
+        }],
+        "content": None,
+    }, ensure_ascii=False)
+    content, calls = parse_tool_response(prose + envelope_text, TOOLS)
+    assert content == prose
+    assert [call["function"]["name"] for call in calls] == ["weather"]
+
+
+def test_truncated_envelope_raises_instead_of_leaking_json() -> None:
+    truncated = '哈哈，这次直接产出成品。\n\n{"type":"tool_calls","tool_calls":[{"name":"weather","arguments":"{"'
+    with pytest.raises(ToolBridgeResponseError) as raised:
+        parse_tool_response(truncated, TOOLS)
+    assert raised.value.code == "invalid_tool_response"
+    assert raised.value.status_code == 502
+    gate = ToolEnvelopeStreamGate()
+    emitted = gate.feed(truncated[:20]) + gate.feed(truncated[20:])
+    assert "tool_calls" not in emitted

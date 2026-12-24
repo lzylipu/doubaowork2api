@@ -110,6 +110,8 @@
                   <div><dt>鉴权</dt><dd>Bearer / x-api-key</dd></div>
                   <div><dt>控制台鉴权</dt><dd>管理员 Cookie 会话</dd></div>
                 </dl>
+                <div class="button-row"><button type="button" class="button ghost small" data-action="copy-base-url">复制 Base URL</button><button type="button" class="button ghost small" data-action="copy-model">复制模型 ID</button></div>
+                <p class="muted small">Hermes / Studio / Codex 等智能体：自定义 provider 填上面的 Base URL，API Key 用网关 Key，模型填模型 ID；Responses 接口为 <code>/v1/responses</code>，同一会话会复用同一个豆包内生会话。</p>
               </section>
             </aside>
           </div>
@@ -365,14 +367,35 @@
     <div id="quotaContent" class="quota-content"></div>
     <div class="dialog-actions"><button type="button" class="button secondary" data-close="quotaDialog">关闭</button></div>
   </dialog>
-  <dialog id="importDialog" class="dialog" aria-labelledby="importTitle">
+  <dialog id="importDialog" class="dialog dialog-wide" aria-labelledby="importTitle">
     <form id="importForm" method="dialog">
       <div class="dialog-heading"><div><span class="eyebrow">ACCOUNT INGEST</span><h2 id="importTitle">导入账号</h2></div><button type="button" class="icon-button" data-action="close-import" aria-label="关闭">×</button></div>
-      <p class="muted">粘贴单个账号 JSON、账号数组，或选择多个 JSON 文件。内容只在本地解析并写入 <code>accounts/</code>。</p>
-      <label class="field"><span>账号 JSON</span><textarea id="importJson" rows="12" spellcheck="false" placeholder='{"id":"account-1","device_id":"...","web_id":"...","cookies":{"sessionid":"..."}}'></textarea></label>
-      <label class="field file-field"><span>或从 JSON 文件导入（可多选）</span><input id="importFiles" type="file" accept=".json,application/json" multiple></label>
+      <p class="muted">Cookie 为必填（<em class="required-mark">*</em>），直接粘贴完整字符串，不限长度；其余字段均可选。多账号点「添加账号」逐行填写。</p>
+      <div class="button-row">
+        <button type="button" class="button secondary" data-action="add-import-row">＋ 添加账号</button>
+        <label class="button secondary">从抓取文件导入 JSON<input type="file" id="importFile" accept=".json,application/json" multiple hidden></label>
+        <a class="button ghost" href="/admin/capture/windows.zip" download>下载 Windows 一键抓取脚本</a>
+      </div>
+      <p class="muted small">Windows 电脑上解压抓取脚本，双击 capture-windows.cmd，粘贴豆包电脑版安装目录，自动抓取完整 Cookie 与设备标识；把导出的 JSON 文件在这里上传即可。</p>
+      <div id="importRows" class="import-rows"></div>
       <p id="importError" class="form-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" class="button ghost" data-action="close-import">取消</button><button type="submit" class="button primary">导入并保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cookieDialog" class="dialog" aria-labelledby="cookieTitle">
+    <form id="cookieForm">
+      <div class="dialog-heading"><div><span class="eyebrow">COOKIE UPDATE</span><h2 id="cookieTitle">更新 Cookie</h2></div><button type="button" class="icon-button" data-close="cookieDialog" aria-label="关闭">×</button></div>
+      <p id="cookieAccountInfo" class="muted small"></p>
+      <label class="field"><span>新的 Cookie <em class="required-mark">*</em></span><textarea id="cookieValue" rows="4" spellcheck="false" required placeholder="直接粘贴完整 Cookie 字符串（a=1; b=2; …），不限长度"></textarea></label>
+      <details class="field-details"><summary>更多（可选）</summary>
+        <div class="field-grid field-grid-top">
+          <label class="field"><span>设备 ID（device_id）</span><input id="cookieDeviceId" maxlength="200" spellcheck="false"></label>
+          <label class="field"><span>web_id</span><input id="cookieWebId" maxlength="200" spellcheck="false"></label>
+        </div>
+      </details>
+      <p id="cookieFeedback" class="form-feedback" role="status" hidden></p>
+      <div class="dialog-actions"><button type="button" class="button ghost" data-close="cookieDialog">取消</button><button type="submit" class="button primary">更新 Cookie</button></div>
     </form>
   </dialog>
 
@@ -415,6 +438,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/ui-assets/app.js?v=20261114-automation"></script>
+  <script src="/ui-assets/app.js?v=20261224-capture"></script>
 </body>
 </html>

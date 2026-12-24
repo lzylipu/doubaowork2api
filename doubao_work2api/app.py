@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import json
 import logging
 import time
 import uuid
+import zipfile
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -65,13 +67,32 @@ WEB_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
                   '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36')
 
 
+async def _fetch_web_context(cookies: dict[str, str], user_agent: str) -> dict[str, Any]:
+    async with httpx.AsyncClient(cookies=cookies, follow_redirects=False, timeout=20,
+            headers={'User-Agent': user_agent, 'Referer': 'https://www.doubao.com/'}) as client:
+        response = await client.get('https://www.doubao.com/chat/')
+        if response.status_code != 200:
+            raise ValueError('豆包页面请求失败，请稍后重试。')
+        return web_context(response.text)
+
+
 async def _complete_import_document(document: Any) -> Any:
-    """Fill device context for cookie-only imports, like a browser login does."""
+    """Fill web-session identity for imports (cookie-only or captured desktop).
+
+    Even when device_id/web_id already exist, the official page is consulted so
+    app_id / pc_version / client_profile / fingerprint match the cookie that is
+    actually being used. A captured desktop cookie without app_id used to be
+    sent as desktop profile with web aid and immediately returned 710022004.
+    """
     if not isinstance(document, dict):
         return document
     account = parse_account_document(document)
-    if account.device_id and account.web_id:
-        return document
+    merged = dict(document)
+    target = dict(merged['account']) if isinstance(merged.get('account'), dict) else dict(merged)
+    fingerprint = account.cookies.get('s_v_web_id') or ''
+    if fingerprint:
+        target['fingerprint'] = fingerprint
+    captured_desktop = str(target.get('client_profile') or '').strip().lower() == 'desktop'
     user_agent = account.user_agent or WEB_USER_AGENT
     try:
         async with httpx.AsyncClient(cookies=account.cookies, follow_redirects=False, timeout=20,
@@ -87,19 +108,31 @@ async def _complete_import_document(document: Any) -> Any:
             uid = str(user.get('user_id_str') or user.get('user_id') or '') if isinstance(user, dict) else ''
             if not uid.isdigit() or int(uid) <= 0:
                 raise ValueError('豆包返回未登录：Cookie 不完整或已过期，请重新登录后复制。')
-            response = await client.get('https://www.doubao.com/chat/')
-            if response.status_code != 200:
-                raise ValueError('豆包页面请求失败，请稍后重试。')
-            context = web_context(response.text)
+            context = await _fetch_web_context(account.cookies, user_agent)
     except UpstreamError as exc:
         raise ValueError(str(exc)) from None
     except httpx.HTTPError:
         raise ValueError('无法连接豆包服务，请稍后重试。') from None
-    merged = dict(document)
-    target = dict(merged['account']) if isinstance(merged.get('account'), dict) else dict(merged)
-    target.update({'cookies': account.cookies, **context, 'user_agent': user_agent})
+    except ValueError:
+        if account.device_id and account.web_id:
+            return _with_target(document, merged, target)
+        raise
+    target.update({'cookies': account.cookies, **context, 'user_agent': user_agent,
+                   'fingerprint': fingerprint})
+    if not account.device_id or captured_desktop:
+        # Cookie-only import without a device id, or a captured desktop package
+        # (client device id from localStorage): use the official web id so the
+        # request looks like a browser session instead of a mismatched desktop.
+        target['device_id'] = context['web_id']
+    if not str(target.get('identity_id') or '').strip() and uid:
+        enterprise = str(user.get('passport_enterprise_user_type') or '0') if isinstance(user, dict) else '0'
+        target['identity_id'] = f'{uid}:{enterprise}'
     if not str(target.get('name') or '').strip():
         target['name'] = str(user.get('name') or '导入账号')[:128]
+    return _with_target(document, merged, target)
+
+
+def _with_target(document: dict, merged: dict, target: dict) -> dict:
     if isinstance(merged.get('account'), dict):
         merged['account'] = target
         return merged
@@ -112,6 +145,13 @@ class AccountPatch(BaseModel):
     name: str | None = Field(default=None, max_length=128)
     remark: str | None = Field(default=None, max_length=512)
     group: str | None = Field(default=None, max_length=64)
+
+
+class AccountCookieUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cookie: str = Field(min_length=1)
+    device_id: str | None = Field(default=None, max_length=200)
+    web_id: str | None = Field(default=None, max_length=200)
 
 
 class AccountSelection(BaseModel):
@@ -133,7 +173,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cooldown_seconds=runtime["cooldown_seconds"],
         account_max_concurrent=runtime["account_max_concurrent"],
     )
-    pool = AccountPool(settings.accounts_dir, cooldown_seconds=settings.cooldown_seconds, account_max_concurrent=settings.account_max_concurrent)
+    pool = AccountPool(settings.accounts_dir, cooldown_seconds=settings.cooldown_seconds,
+                       account_max_concurrent=settings.account_max_concurrent,
+                       challenge_cooldown_seconds=settings.challenge_cooldown_seconds)
     pool.load()
     transport = DirectTransport(settings)
     request_log = RequestLog(path=settings.data_dir / 'requests.sqlite3')
@@ -551,6 +593,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not cap_only:
                 await transport.configure(current)
             pool.cooldown_seconds = current.cooldown_seconds
+            pool.challenge_cooldown_seconds = current.challenge_cooldown_seconds
             pool.account_max_concurrent = current.account_max_concurrent
             service.default_model = current.default_model
             app.state.settings = current
@@ -687,6 +730,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"created": result.created, "cookie_count": result.cookie_count,
                 "source": result.source, "account": result.account.public_dict()}
 
+    @app.get("/admin/capture/windows.zip", dependencies=[Depends(require_admin)])
+    async def capture_windows_zip():
+        source = Path(__file__).resolve().parent.parent / "scripts" / "windows"
+        files = ("capture-windows.cmd", "capture_windows.py")
+        if not all((source / name).is_file() for name in files):
+            raise HTTPException(404, "抓取脚本不在当前安装包中。")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in files:
+                archive.write(source / name, name)
+        return Response(
+            buffer.getvalue(), media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="doubao-capture-windows.zip"'},
+        )
+
     @app.post("/admin/accounts/import", dependencies=[Depends(require_admin)])
     async def import_accounts(payload: AccountImportRequest):
         documents = payload.accounts if payload.accounts is not None else (
@@ -749,6 +807,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         account = await pool.update_metadata(account_id, fields)
         return {"data": account.public_dict()}
 
+    @app.post("/admin/accounts/{account_id}/cookie", dependencies=[Depends(require_admin)])
+    async def update_account_cookie(account_id: str, payload: AccountCookieUpdate):
+        existing = pool.find(account_id)
+        if existing is None:
+            raise KeyError(account_id)
+        document: dict[str, Any] = {"id": account_id, "cookie": payload.cookie}
+        if payload.device_id:
+            document["device_id"] = payload.device_id.strip()
+        elif existing.device_id:
+            # The device id identifies the device this account already used;
+            # refreshing a cookie must not rotate it.
+            document["device_id"] = existing.device_id
+        if payload.web_id:
+            document["web_id"] = payload.web_id.strip()
+        if not (document.get("device_id") and document.get("web_id")):
+            document = await _complete_import_document(document)
+        account = await pool.upsert(document)
+        return {
+            "ok": True,
+            "cookie_count": len(account.cookies),
+            "data": account.public_dict(),
+        }
+
     @app.post("/admin/accounts/{account_id}/clear-cooldown", dependencies=[Depends(require_admin)])
     async def clear_account_cooldown(account_id: str):
         return {"data": (await pool.clear_cooldown(account_id)).public_dict()}
@@ -763,6 +844,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         spec = catalog.find(selected_model)
         if spec is None:
             raise ValueError('模型不在当前目录中。')
+        # Refresh web-session identity from the official page before probing:
+        # stale web_id / pc_version is a known trigger for 710022004.
+        existing_account = pool.find(account_id)
+        if existing_account is not None:
+            try:
+                context = await _fetch_web_context(
+                    existing_account.cookies, existing_account.user_agent or WEB_USER_AGENT
+                )
+                await pool.update_context(account_id, {
+                    **context,
+                    'fingerprint': existing_account.cookies.get('s_v_web_id') or '',
+                })
+            except Exception:
+                pass
         request = service.prepare(ChatCompletionRequest(
             model=selected_model,
             messages=[ChatMessage(role="user", content="只回复 OK")],

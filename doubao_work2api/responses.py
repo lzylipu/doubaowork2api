@@ -941,6 +941,7 @@ def responses_to_chat(
 
     if not isinstance(payload, dict):
         _fail("payload must be an object.", "invalid_payload")
+    raw_cache_key = payload.get("prompt_cache_key")
     payload = without_client_hints(payload)
     _validate_payload_shape(payload)
 
@@ -1039,7 +1040,13 @@ def responses_to_chat(
     user = payload.get("user")
     if user is not None:
         fields["user"] = _string(user, "user", "invalid_user")
-    return ChatCompletionRequest(**fields)
+    request = ChatCompletionRequest(**fields)
+    if isinstance(raw_cache_key, str) and raw_cache_key.strip():
+        # Clients such as Hermes/Studio/Codex reuse one prompt_cache_key per
+        # conversation. Use it only as an account/native-session hint; never
+        # forward it to upstream.
+        request._conversation_hint = raw_cache_key.strip()[:512]
+    return request
 
 
 def _select_reasoning_text(value: Mapping[str, Any]) -> str:

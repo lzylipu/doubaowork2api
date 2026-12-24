@@ -29,13 +29,28 @@ def test_query_contains_required_desktop_identity() -> None:
     assert "web_tab_id=" in query
 
 
+def test_query_prefers_current_session_cookie_fingerprint() -> None:
+    transport = DirectTransport(Settings())
+    query = transport._query(
+        Account(
+            id="one",
+            cookies={"sessionid": "x", "s_v_web_id": "verify_new"},
+            device_id="device-1",
+            web_id="web-1",
+            fingerprint="verify_old",
+        )
+    )
+    assert "fp=verify_new" in query
+    assert "verify_old" not in query
+
+
 def test_classify_body_error_ignores_success_codes() -> None:
     classify_body_error({"code": 0})
     classify_body_error({"code": 200})
     classify_body_error({})
 
 
-@pytest.mark.parametrize(('code', 'error'), [(710022004, UpstreamChallengeError), (710012001, UpstreamAuthError), (710022005, UpstreamRateLimitError), (999999, UpstreamError)])
+@pytest.mark.parametrize(('code', 'error'), [(710022004, UpstreamChallengeError), (710022002, UpstreamRateLimitError), (710012001, UpstreamAuthError), (710022005, UpstreamRateLimitError), (999999, UpstreamError)])
 def test_stream_error_codes_are_classified_without_leaking_metadata(code, error):
     with pytest.raises(error) as raised:
         classify_body_error({'_event': 'STREAM_ERROR', 'error_code': code, 'code': 0, 'error_msg': 'private upstream metadata'})

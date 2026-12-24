@@ -35,7 +35,14 @@ async def scan_desktop_account(
         "device_id": device_id,
         "web_id": web_id,
         "cookies": cookies,
+        "client_profile": "desktop",
     }
+    if getattr(identity, "client_version", ""):
+        document["client_version"] = identity.client_version
+    if getattr(identity, "user_agent", ""):
+        document["user_agent"] = identity.user_agent
+    if cookies.get("s_v_web_id"):
+        document["fingerprint"] = cookies["s_v_web_id"]
     account = await pool.upsert(document)
     return DesktopScanResult(
         account=account,

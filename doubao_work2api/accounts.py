@@ -49,8 +49,16 @@ class Account:
 
     @property
     def failure_type(self):
-        if self.error_code in {'403','412','710022002','710022004','712010702'}:
+        if self.error_code in {'403','412','710022004','712010702'}:
+            # A challenge pauses the account for a cooldown instead of locking
+            # it until a human clicks something. Once the cooldown expires the
+            # next request probes upstream again (one request, not a burst).
+            if self.cooldown_until > 0 and self.cooldown_until <= time.time():
+                return ''
             return 'needs_verification'
+        if self.error_code == '710022002':
+            # Frequency block: recoverable by waiting, not by human verification.
+            return ''
         if self.error_code in {'401','710012001'}:
             return 'needs_login'
         return ''
@@ -244,9 +252,11 @@ class AccountPool:
         *,
         cooldown_seconds: int = 60,
         account_max_concurrent: int = 0,
+        challenge_cooldown_seconds: int = 1800,
     ) -> None:
         self.accounts_dir = accounts_dir
         self.cooldown_seconds = cooldown_seconds
+        self.challenge_cooldown_seconds = challenge_cooldown_seconds
         self.account_max_concurrent = account_max_concurrent
         self._accounts: list[Account] = []
         self._index = 0
@@ -350,11 +360,43 @@ class AccountPool:
             account.in_flight = max(0, account.in_flight - 1)
 
     def mark_cooldown(
-        self, account: Account, reason: str, error_code: str = ""
+        self, account: Account, reason: str, error_code: str = "",
+        *, seconds: int | None = None,
     ) -> None:
         candidate = replace(account)
-        candidate.cooldown(self.cooldown_seconds, reason, error_code)
+        candidate.cooldown(self.cooldown_seconds if seconds is None else seconds, reason, error_code)
         self._persist_update(account, candidate)
+
+    def mark_challenge(
+        self, account: Account, reason: str, error_code: str = "",
+        *, seconds: int | None = None,
+    ) -> None:
+        candidate = replace(account)
+        candidate.cooldown(
+            self.challenge_cooldown_seconds if seconds is None else seconds,
+            reason, error_code,
+        )
+        self._persist_update(account, candidate)
+
+    async def update_context(self, account_id: str, updates: dict[str, Any]) -> Account:
+        """Refresh official web-session fields (web_id/app_id/version) in place.
+
+        device_id is intentionally never overwritten here: it identifies the
+        device the account already used and must stay stable.
+        """
+        allowed = ('web_id', 'app_id', 'client_version', 'client_profile',
+                   'fingerprint', 'user_agent')
+        async with self._lock:
+            account = self.find(account_id)
+            if account is None:
+                raise KeyError(account_id)
+            patch = {key: str(updates[key]) for key in allowed
+                     if updates.get(key) and str(updates[key]) != getattr(account, key)}
+            if not patch:
+                return account
+            candidate = replace(account, **patch)
+            self._persist_update(account, candidate)
+            return account
 
     def mark_success(self, account: Account, *, started_at: float | None = None) -> None:
         # A concurrent request's later failure must survive this request's
@@ -393,6 +435,7 @@ class AccountPool:
                 existing, cookies=incoming.cookies,
                 device_id=incoming.device_id or existing.device_id,
                 web_id=incoming.web_id or existing.web_id,
+                fingerprint=incoming.cookies.get('s_v_web_id') or existing.fingerprint,
             )
             for name in ("name", "remark", "group", "enabled", "device_name", 'identity_id', 'app_id', 'client_profile', 'client_version', 'fingerprint', 'user_agent'):
                 if name in document:

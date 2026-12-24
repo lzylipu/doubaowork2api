@@ -67,7 +67,7 @@ class BrowserLogin:
         return {'id':identifier,'status':'waiting','expires_at':session['expires'],
                 'message':'请在服务所在电脑的独立浏览器中登录豆包，再点击「完成登录并导入」。'}
 
-    async def cdp(self, session, method):
+    async def cdp(self, session, method, params=None):
         path = session['profile']/'DevToolsActivePort'
         if not path.exists():
             raise ValueError('浏览器尚未就绪，请稍后再试。')
@@ -75,7 +75,7 @@ class BrowserLogin:
         if not port.isdigit() or not endpoint.startswith('/devtools/browser/'):
             raise ValueError('独立浏览器调试地址无效。')
         async with connect(f'ws://127.0.0.1:{int(port)}{endpoint}',open_timeout=5,max_size=4*1024*1024) as socket:
-            await socket.send(json.dumps({'id':1,'method':method}))
+            await socket.send(json.dumps({'id':1,'method':method,'params':params or {}}))
             async def receive():
                 async for raw in socket:
                     value = json.loads(raw)
@@ -110,12 +110,27 @@ class BrowserLogin:
                 response = await client.get('https://www.doubao.com/chat/')
                 response.raise_for_status()
                 context = web_context(response.text)
+            device_id = await self._browser_device_id(session)
             identity_id = uid+':'+str(user.get('passport_enterprise_user_type') or '0')
             account = await self.pool.upsert({'id':'doubao-'+hashlib.sha256(identity_id.encode()).hexdigest()[:24],
-                'identity_id':identity_id,'cookies':cookies,**context,'user_agent':ua,
+                'identity_id':identity_id,'cookies':cookies,
+                'device_id':device_id or context['web_id'],**context,'user_agent':ua,
                 'fingerprint':cookies.get('s_v_web_id',''),'name':str(user.get('name') or '浏览器账号')[:128]})
         await self.cancel(identifier,owner)
         return {'status':'confirmed','account_id':account.id}
+
+    async def _browser_device_id(self, session):
+        """Read the device id the logged-in Doubao page stored in localStorage."""
+        try:
+            result = await self.cdp(session, 'Runtime.evaluate', {
+                'expression': "localStorage.getItem('client_device_info') || ''",
+                'returnByValue': True,
+            })
+            raw = (result.get('result') or {}).get('value') or ''
+            value = json.loads(raw).get('deviceId') if isinstance(raw, str) and raw else None
+            return str(value) if value and str(value).isdigit() else ''
+        except Exception:
+            return ''
 
     async def cancel(self, identifier, owner):
         session = self.session(identifier,owner)

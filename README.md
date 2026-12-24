@@ -110,6 +110,8 @@ Responses 客户端使用 `POST /v1/responses`：
 
 - [API 与配置](docs/API.md)
 - [部署、账号导入与备份](docs/DEPLOYMENT.md)
+- [Windows 一键抓取凭据](docs/CAPTURE.md)
+- [接入智能体](docs/INTEGRATION.md)
 - [版本说明](CHANGELOG.md)
 - [来源与许可](THIRD_PARTY_NOTICES.md)
 

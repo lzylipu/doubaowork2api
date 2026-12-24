@@ -356,7 +356,8 @@ async def test_keepalive_cancellation_releases_source():
 def test_web_context_and_redirect_allowlist():
     router = {'loaderData':{'chat_layout':{'chat_layout':{'launchCore':{'web_id':'1234567890123456789'},'aid':'582478','pc_version':'2.0'}}}}
     context = web_context('<script>window._ROUTER_DATA = '+json.dumps(router)+';</script>')
-    assert context['device_id'] == '1234567890123456789' and context['client_profile'] == 'web'
+    assert context['web_id'] == '1234567890123456789' and context['client_profile'] == 'web'
+    assert 'device_id' not in context  # device_id must not be overwritten by web_id
     assert trusted_url('https://accounts.doubao.com/sso')
     for url in ('http://www.doubao.com/', 'https://doubao.com.evil.test/', 'https://doubao.com:8443/', 'https://user@www.doubao.com/'):
         assert not trusted_url(url)

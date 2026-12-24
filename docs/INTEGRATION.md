@@ -1,0 +1,42 @@
+# 接入智能体（Hermes / Studio / Codex / 任意 OpenAI 兼容客户端）
+
+网关同时提供 Chat Completions 与 Responses 两套接口，模型 ID 直接使用官方 `model_item_key`
+（如 `person-deepseek-v4-1-flash-261017`），不需要改写或映射。
+
+| 项目 | 值 |
+| --- | --- |
+| Base URL | `http://<网关地址>:18789/v1` |
+| Chat 接口 | `POST /v1/chat/completions` |
+| Responses 接口 | `POST /v1/responses` |
+| 模型列表 | `GET /v1/models` |
+| 鉴权 | `Authorization: Bearer <API Key>` 或 `x-api-key` |
+| API Key | 在面板「设置」里创建，不是管理员密码 |
+
+## Hermes / Ekko Studio
+
+作为自定义 provider 添加：
+
+- Base URL：`http://<网关地址>:18789/v1`
+- API Key：面板里创建的 Key
+- 模型：从模型清单里选一个，例如 `person-deepseek-v4-1-flash-261017`
+- 优选 `api_mode: chat_completions`；如果客户端使用 Responses（如 Codex 风格），网关同样支持，
+  并会用请求里的 `prompt_cache_key` / `metadata.conversation_id` / `x-conversation-id` 作为会话线索。
+
+## 会话与工具说明
+
+- 同一会话的连续请求会复用同一个豆包原生会话，工具调用轮次也复用，不会每轮新建豆包会话。
+- 工具调用由网关文本桥接实现：客户端声明 `tools` 后，模型返回工具信封，网关转成标准 `tool_calls` 发给客户端执行；
+  带工具的请求自动关闭豆包自带的工作模式（`agent_mode=0`），避免上游自己去调内置工具而挂起。
+- 长上下文：模型窗口以模型清单里的「上下文窗口」为准，客户端应自行裁剪或开启自动截断/压缩；
+  明显超过窗口的请求会被拒绝（不要带着 20 万 token 的旧会话直接切模型）。
+- 风控：账号维度串行节流（默认每账号 1.5 秒间隔）；遇到 `710022004` 人机验证会冷却 30 分钟后自动重试探测，
+  `710022002` 访问频繁冷却 3 分钟。冷却期间请求会在网关侧直接返回，不会继续打上游。
+
+## 最小调用示例
+
+```bash
+curl http://<网关地址>:18789/v1/chat/completions \
+  -H "Authorization: Bearer <API Key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"person-deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"只回复 OK"}]}'
+```

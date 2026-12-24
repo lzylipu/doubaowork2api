@@ -504,6 +504,13 @@ def upstream_payload(
             "memory_profile": spec.memory_profile,
             "total_window_size": str(spec.context_window),
         }
+    if tools:
+        # Tool calls are bridged as text envelopes. Leaving Doubao's own agent
+        # mode on makes the upstream model invoke its built-in desktop tools
+        # (terminal/files) in its sandbox and wait there instead of answering.
+        payload["option"]["agent_mode"] = 0
+        payload["option"]["aggregate_params"]["agent_mode"] = "0"
+        payload["ext"]["agent_mode"] = "0"
     image_count = sum(1 for message in request.messages if isinstance(message.content, list) for part in message.content if part.get("type") == "image_url")
     if image_count != len(images or []):
         raise RequestValidationError("Image inputs must be uploaded before building the upstream request.", code="images_not_prepared")

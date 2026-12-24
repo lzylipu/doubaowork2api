@@ -24,6 +24,7 @@ class ChatCompletionRequest(BaseModel):
     _official_usage: Any = PrivateAttr(default=None)
     _verification_probe_id: str = PrivateAttr(default='')
     _native_reused: bool = PrivateAttr(default=False)
+    _native_save: Any = PrivateAttr(default=None)
 
     model: str = DEFAULT_MODEL_ID
     messages: list[ChatMessage] = Field(min_length=1)

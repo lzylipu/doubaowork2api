@@ -217,6 +217,11 @@ class ChatService:
                     finish_reason="tool_calls" if has_tools else finish_reason,
                 )
             )
+            self._log_usage(log_entry, request, "".join(visible_output), "".join(reasoning_output))
+            # Mark success before the terminal [DONE] frame: Responses streaming
+            # converts stop reading at [DONE], which closes this generator before
+            # it could otherwise resume past the yield.
+            self._log_success(log_entry)
             if request.stream_options and request.stream_options.get("include_usage"):
                 from .context import estimate_request_tokens
                 prompt_count = estimate_request_tokens(request)
@@ -226,9 +231,7 @@ class ChatService:
                     "created": int(time.time()), "choices": [],
                     "usage": request._official_usage or {"prompt_tokens": prompt_count, "completion_tokens": completion_count, "total_tokens": prompt_count + completion_count, "is_estimated": True},
                 })
-            self._log_usage(log_entry, request, "".join(visible_output), "".join(reasoning_output))
             yield "data: [DONE]\n\n"
-            self._log_success(log_entry)
         except Exception as exc:
             self._log_failure(log_entry, str(exc))
             raise
@@ -256,6 +259,7 @@ class ChatService:
         buffered: list[str] = []
         raw_parts: list[str] = []
         emitted_parts: list[str] = []
+        plain_parts: list[str] = []
         gate = ToolEnvelopeStreamGate() if bridge_enabled else None
         has_answer = False
         calls: list[dict[str, Any]] = []
@@ -289,6 +293,8 @@ class ChatService:
                 else:
                     visible = budget.feed(kind, text)
                     if visible:
+                        if kind == "content":
+                            plain_parts.append(visible)
                         yield kind, visible
                     if budget.finished:
                         yield "finish", budget.finish_reason
@@ -329,10 +335,46 @@ class ChatService:
         else:
             tail = budget.flush()
             if tail:
+                plain_parts.append(tail)
                 yield "content", tail
         if not has_answer:
             raise UpstreamError("Doubao returned an empty response.", code="empty_response")
+        if bridge_enabled:
+            self._remember_native(request, content, calls)
+        elif structured:
+            self._remember_native(request, content, [])
+        else:
+            self._remember_native(request, "".join(plain_parts), [])
         yield "finish", "tool_calls" if calls and not budget.finished else budget.finish_reason
+
+    def _remember_native(self, request, content, calls):
+        """Record the native conversation once the response is validated."""
+        state = getattr(request, '_native_save', None)
+        if not state:
+            return
+        added = []
+        if content:
+            added.append(ChatMessage(role='assistant', content=content))
+        if calls:
+            normalized = [
+                {
+                    'id': call.get('id'),
+                    'type': 'function',
+                    'function': {
+                        'name': call['function']['name'],
+                        'arguments': call['function']['arguments'],
+                    },
+                }
+                for call in calls
+            ]
+            added.append(ChatMessage(role='assistant', content=None, tool_calls=normalized))
+        if not added:
+            return
+        self.native_sessions.save(
+            state['key'], state['account'], state['signature'],
+            state['messages'] + added,
+            state['conversation_id'], state['section_id'],
+        )
 
     async def _fragments_with_retry(
         self,
@@ -428,16 +470,21 @@ class ChatService:
                 account.error_code = exc.code
                 account.last_error_at = time.time()
                 try:
-                    await self.pool.set_enabled(account.id, account.enabled)
+                    # Pause for the challenge cooldown instead of locking the
+                    # account until a human intervenes; after the cooldown the
+                    # next real request probes upstream once.
+                    self.pool.mark_challenge(account, exc.message, exc.code)
                 except Exception:
-                    account.enabled = False
                     account.last_error = exc.message
                 last_error = exc
             except UpstreamRateLimitError as exc:
                 self.affinity.forget(affinity_key)
                 if emitted:
                     raise
-                self.pool.mark_cooldown(account, exc.message, error_code=exc.code)
+                # 710022002 is a frequency block: wait longer than the generic
+                # cooldown before retrying.
+                seconds = max(self.pool.cooldown_seconds, 180) if exc.code == '710022002' else None
+                self.pool.mark_cooldown(account, exc.message, error_code=exc.code, seconds=seconds)
                 last_error = exc
             except ImageUploadError:
                 # A storage upload failure does not invalidate this account and
@@ -481,9 +528,16 @@ class ChatService:
         affinity_key = self.affinity.key(request)
         signature = json.dumps([request.normalized_model,resolve_reasoning_effort(request),
             request.response_format,getattr(request,'verbosity',None),request.stop,
-            request.max_tokens,request.max_completion_tokens],sort_keys=True)
-        eligible = self.routing.config['native_sessions'] and not request.tools and not images
+            request.max_tokens,request.max_completion_tokens,
+            getattr(request,'tools',None),getattr(request,'tool_choice',None),
+            getattr(request,'parallel_tool_calls',None)],sort_keys=True,default=str)
+        # Tool turns can reuse the native conversation too: the tool protocol
+        # lives in the conversation's first message, so later turns only send
+        # the new tool results instead of creating another Doubao chat.
+        eligible = self.routing.config['native_sessions'] and not images
         entry, reserved = self.native_sessions.reserve(affinity_key,account,request,signature) if eligible else (None,False)
+        if eligible:
+            request._native_save = None
         request._native_reused = bool(entry)
         if entry:
             from .protocol import render_prompt
@@ -513,11 +567,13 @@ class ChatService:
                             collected[kind].append(text)
                             yield kind, text
             if reserved and complete and conversation_id:
-                assistant = ChatMessage(role='assistant',content=''.join(collected['content']))
-                if collected['reasoning']:
-                    assistant.reasoning_content = ''.join(collected['reasoning'])
-                self.native_sessions.save(affinity_key,account,signature,
-                    request.messages+[assistant],conversation_id,section_id)
+                # Save only after the response conversion succeeds; the upper
+                # layer knows the client-visible text and tool calls.
+                request._native_save = {
+                    'key': affinity_key, 'account': account, 'signature': signature,
+                    'messages': list(request.messages), 'conversation_id': conversation_id,
+                    'section_id': section_id,
+                }
         finally:
             if reserved:
                 self.native_sessions.release(affinity_key,invalidate=not complete)

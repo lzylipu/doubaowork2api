@@ -1,10 +1,88 @@
 # 版本说明
 
+## v1.0.10 · 2026-12-24
+
+- 修复用 Windows 抓取包导入后“一用就 710022004”：导入补全逻辑此前在建档已带 device_id/web_id 时直接跳过官网刷新，
+  导致桌面客户端 cookie 带着空 app_id、desktop 画像和客户端版本发出请求。现在即使已有 device_id/web_id 也会刷新
+  官网网页上下文（app_id=497858、pc_version、client_profile=web、fingerprint=当前 s_v_web_id），并把抓取包的
+  客户端设备号换成官网 web_id，后续请求按网页会话身份发出。
+- 网页画像查询参数对齐官方网页真实请求：新增 `os=windows`，移除仅桌面端才有的 `chromium_version`、`channel`、
+  `client_platform`、`runtime`、`runtime_version`（多余字段是风控信号）。
+- 导入时自动补 identity_id（user_id:enterprise_type）。
+- 新增测试：桌面抓取导入对齐网页身份、网页请求参数与官网一致；抓取/风控/传输 39 passed。
+- 说明：710022004 是账号级 shark_admin verify，网页端同账号发消息也会被拒（response 同样 710022004），
+  需要在该账号的豆包客户端/官网完成一次安全验证后才会解除，网关侧无法绕过。
+
+## v1.0.9 · 2026-12-24
+
+- 抓取脚本内置纯 Python AES-256-GCM 实现（零第三方依赖）：Windows 没装 `cryptography` 也能离线解密
+  Chromium `v10/v11` Cookie，不再出现整屏“解密失败：需要 cryptography 库”。
+- 抓取脚本定位客户端 exe 增强：读取运行中进程路径（PowerShell）、扫描 `%LOCALAPPDATA%\Doubao\Application\*`、
+  匹配任何名字含 doubao 的 exe（排除 uninst），找不到数据目录之外的安装位置也能走 CDP 抓取。
+- 离线抓取失败时自动改用调试口（CDP）重启客户端抓取，不再依赖特定报错文本触发。
+- 新增测试：用伪造的 Chromium v10 密文（含 32 字节 host 前缀）验证纯 Python 解密与篡改 tag 拒绝；
+  `tests/test_capture_integration.py` 7 passed。
+
+## v1.0.8 · 2026-12-24
+
+- 修复抓取脚本“数据目录已经找到，却提示没有 Cookie 数据库”：`_has_cookies()` 误把 profile 目录当成数据根目录，
+  检查 `Default/Default/Network/Cookies` 永远失败；现在按 profile 目录检查 `Network/Cookies`（兼容旧版 `Cookies`）。
+- 抓取脚本支持直接粘贴 profile 目录（`...\User Data\Default`）；exe 探测补充 `Program Files\Doubao` 等安装位置，
+  方便 `--relaunch` / CDP 抓取。
+- Windows 上读取被客户端独占锁定的 Cookie 库改用 `CreateFileW(FILE_SHARE_ALL)` 共享读（与 doubao-gw 同法），
+  客户端开着也能离线抓取，不再强制先退出。
+- 新增测试：合成 `User Data/Default/Network/Cookies` 目录结构，断言自动探测与 profile 定位正确。
+
+## v1.0.7 · 2026-12-24
+
+- 修复 Windows 一键抓取脚本无法运行：`capture-windows.cmd` 原为 UTF-8 + LF 换行，中文 Windows 的 cmd.exe
+  按 GBK 解析后把中文当成命令执行（大量“不是内部或外部命令”）。现改为纯 ASCII + CRLF，中文提示通过
+  PowerShell 输出（base64 解码），Python 输出为主。
+- 批处理增强：依次探测 `py -3`、`python`、`%LOCALAPPDATA%\Programs\Python\Python3*`、`%ProgramFiles%\Python3*`，
+  并实际执行 `import sys` 校验（避开 Microsoft Store 的空壳 `python.exe`）。
+- 抓取脚本：未提供路径时先自动探测数据目录，找不到才提示粘贴；离线解密缺少 `cryptography` 时自动改用
+  CDP 重启客户端抓取，无需先手动装库。
+- 文档 `docs/CAPTURE.md` 补充两种方式说明与常见问题（乱码/无 Python/找不到导出文件）。
+- 测试 `tests/test_capture_integration.py` 增加断言：压缩包内 `.cmd` 必须纯 ASCII 且为 CRLF。
+
+## v1.0.6 · 2026-12-24
+
+- 新增 Windows 一键抓取脚本 `scripts/windows/capture-windows.cmd` + `capture_windows.py`：粘贴安装目录自动探测，优先调试口（CDP）取全量含 HttpOnly Cookie，其次离线解密（DPAPI+AES-GCM），并读取 `client_device_info` 的 device_id、web_id、客户端版本、Chromium 版本、渠道、UA，导出 JSON 或直接 `--upload` 上传网关。
+- 管理面板「导入账号」增加「从抓取文件导入 JSON」文件选择与「下载 Windows 一键抓取脚本」（`GET /admin/capture/windows.zip`），并支持 `{account:{...}}` 包裹的抓取导出格式；概览页新增复制 Base URL / 模型 ID 与接入提示。
+- 离线扫描补齐客户端版本、UA、`s_v_web_id` 指纹，并优先从 `localStorage` 读取设备号。
+- Responses 接口把 `prompt_cache_key` 用作账号粘滞与原生会话线索（不转发上游），Hermes/Studio 等客户端的会话复用因此能命中。
+- 新增文档 `docs/CAPTURE.md`、`docs/INTEGRATION.md`；Dockerfile 一并打包 `scripts/`。
+- 修复 Responses 流式请求在正常结束后被记录为 `request ended before completion` 的问题：在输出终止帧 `[DONE]` 之前完成日志记为成功。
+
+## v1.0.5 · 2026-12-24
+
+- 修复请求身份错配（710022004 的主要诱因）：`web_context` 不再把官网 `web_id` 覆盖成 `device_id`；更新 Cookie、复测账号时保留已绑定的 `device_id`，只从官网刷新 `web_id` / `app_id` / `pc_version`。
+- 浏览器登录导入时从页面 `localStorage.client_device_info.deviceId` 读取真实设备号，读不到才退回 `web_id`。
+- `chromium_version` 跟随浏览器 User-Agent 的主版本，不再固定 147 与 UA 不一致。
+- 请求节流：同一账号的上游流串行执行，两轮之间默认间隔 1 秒（`DOUBAO_WORK_MIN_INTERVAL_SECONDS`），避免并发流触发风控。
+- 区分两类风控：`710022002`（访问频繁）按限流处理，冷却至少 180 秒后自动恢复；`710022004`（人机验证）改为挑战冷却 30 分钟（`DOUBAO_WORK_CHALLENGE_COOLDOWN_SECONDS`），冷却到期后下一次真实请求自动探测一次，不再永久卡在“需人工验证”。
+- 「复测账号」前先从官网刷新网页会话上下文（`web_id`、`app_id`、`pc_version`、当前会话指纹）。
+
+## v1.0.4 · 2026-12-24
+
+- 带工具的请求也复用同一个豆包原生会话：首轮写入工具协议，后续工具结果作为新消息追加，不再每轮新建一个豆包对话。
+- 原生会话历史校验按逻辑轮次分组，兼容客户端把工具调用轮次写成单条消息或正文+工具调用两条消息的两种形态；工具集变化时自动新开会话。
+- 仅在实际返回转换校验成功后记录会话，解析失败的响应不会污染复用状态。
+- 带工具的请求关闭豆包自带的工作模式（`agent_mode=0`）：之前上游会把客户端声明的工具当成它内置的桌面工具（terminal 等）在沙箱里自己执行，导致请求长时间挂起或只回一句“我来执行”；关闭后模型只按文本协议返回工具信封。
+- 上游只发心跳、长期没有有效事件时按请求超时中止（`upstream_timeout`），不再无限挂起。
+
+## v1.0.3 · 2026-12-24
+
+- 工具桥接同时接受 `{"name","arguments"}` 与 `{"id","type":"function","function":{...}}` 两种调用写法，夹在正文或与其他信封重复时都能正确提取、去重。
+- 模型吐出残缺或无法解析的工具信封时不再把原始 JSON 当正文输出给用户，而是返回可重试的 `invalid_tool_response` 错误。
+
 ## v1.0.2 · 2026-12-24
 
 - 工具桥接解析支持模型把工具调用信封夹在正文中间、重复输出多个信封或包在 Markdown 代码块里的情况：提取全部合法调用并去重，保留正文，去掉 `content:null` 等碎片行。
 - 带工具的流式请求改为边生成边输出正文，只暂存可能开始工具信封的片段，不再等整段回答结束才一次性返回。
 - 工具调用解析失败时保留原有正文流；纯文本回复不再被缓冲延迟。
+- 账号面板改为表单式多行导入（Cookie 必填，其余可选）并新增「更新 Cookie」弹窗。
+- 修复更新 Cookie 后仍沿用旧会话指纹 `fp` 导致上游持续返回 `710022004` 的问题：指纹随当前 `s_v_web_id` 同步，请求固定使用当前会话指纹。
 
 ## v1.0.1 · 2026-12-24
 

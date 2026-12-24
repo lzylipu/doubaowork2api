@@ -23,6 +23,10 @@ class OfflineIdentity:
     cookies: dict[str, str]
     device_id: str
     web_id: str
+    client_version: str = ""
+    chromium_version: str = ""
+    channel: str = ""
+    user_agent: str = ""
 
 
 def default_user_data_dir() -> Path:
@@ -249,6 +253,65 @@ def _json_objects(data: bytes) -> list[dict[str, Any]]:
     return objects
 
 
+def _storage_values(data: bytes, key: str) -> list[dict[str, Any]]:
+    """Return every JSON object stored in LevelDB under a localStorage key.
+
+    Chromium localStorage records look like
+    ``_https://www.doubao.com\\x00\\x01client_device_info`` followed by a
+    one-byte encoding marker and the JSON value.
+    """
+    marker = key.encode("utf-8")
+    values: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    start = 0
+    while True:
+        index = data.find(marker, start)
+        if index < 0:
+            break
+        start = index + len(marker)
+        brace = data.find(b"{", start, start + 64)
+        if brace < 0:
+            continue
+        window = data[brace:brace + 8192].decode("utf-8", "ignore")
+        try:
+            value, _ = decoder.raw_decode(window)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            values.append(value)
+    return values
+
+
+def _local_storage_identity(profile: Path) -> dict[str, str]:
+    """Read device identity fields the Doubao client keeps in localStorage."""
+    data = _read_leveldb_bytes(profile)
+    if not data:
+        return {}
+    result: dict[str, str] = {}
+
+    def pick(key: str, *names: str) -> str:
+        for value in reversed(_storage_values(data, key)):
+            for name in names:
+                item = value.get(name)
+                if isinstance(item, (str, int)) and str(item).strip():
+                    return str(item).strip()
+        return ""
+
+    result["device_id"] = pick("client_device_info", "deviceId", "deviceIdCustom")
+    result["client_version"] = pick("client_device_info", "clientVersion", "appVersion")
+    result["chromium_version"] = pick("client_device_info", "chromiumVersion")
+    result["channel"] = pick("client_device_info", "appChannel", "channel")
+    result["user_agent"] = pick("client_device_info", "userAgent")
+    result["web_id"] = pick("samantha_web_web_id", "web_id")
+    if not result["chromium_version"]:
+        result["chromium_version"] = pick("client_brand_info", "chromiumVersion")
+    if not result["client_version"]:
+        result["client_version"] = pick("client_brand_info", "version")
+    if not result["channel"]:
+        result["channel"] = pick("client_brand_info", "channel", "appChannel")
+    return {key: value for key, value in result.items() if value}
+
+
 def _read_identity(profile: Path) -> tuple[str, str]:
     data = _read_leveldb_bytes(profile)
     if not data:
@@ -280,6 +343,9 @@ def _read_identity(profile: Path) -> tuple[str, str]:
         compact_device, compact_web = _compact_identity(data)
         device_id = device_id or compact_device
         web_id = web_id or compact_web
+    storage_identity = _local_storage_identity(profile)
+    device_id = storage_identity.get("device_id") or device_id
+    web_id = storage_identity.get("web_id") or web_id
     if not candidates and not (device_id and web_id):
         raise OfflineScanError(
             "没有找到豆包工作电脑版的登录身份，请先登录客户端。"
@@ -356,8 +422,13 @@ def scan_offline_account(user_data_dir: Path | None = None) -> OfflineIdentity:
     key = _cookie_key(root)
     cookies = _read_cookies(profile, key)
     device_id, web_id = _read_identity(profile)
+    storage_identity = _local_storage_identity(profile)
     return OfflineIdentity(
         cookies=cookies,
         device_id=device_id,
         web_id=web_id,
+        client_version=storage_identity.get("client_version", ""),
+        chromium_version=storage_identity.get("chromium_version", ""),
+        channel=storage_identity.get("channel", ""),
+        user_agent=storage_identity.get("user_agent", ""),
     )

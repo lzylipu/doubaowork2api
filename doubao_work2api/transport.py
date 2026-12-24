@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -27,6 +29,11 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/2.36.11"
 )
+
+
+def _chromium_version(user_agent: str) -> str:
+    match = re.search(r"Chrome/([0-9.]+)", user_agent or "")
+    return match.group(1) if match else "147.0.0.0"
 
 
 def classify_status(status: int, body: str) -> None:
@@ -67,7 +74,13 @@ def classify_body_error(payload: dict[str, Any]) -> None:
         raise UpstreamAuthError(
             "Doubao session was revoked; import a fresh account.", code=code
         )
-    if code in {"710022002", "710022004", "712010702"}:
+    if code in {"710022002"}:
+        # "当前服务访问频繁" — a frequency block: wait and retry later rather
+        # than demanding a human captcha.
+        raise UpstreamRateLimitError(
+            f"Doubao account is rate limited ({code}).", code=code
+        )
+    if code in {"710022004", "712010702"}:
         raise UpstreamChallengeError(
             f"Doubao requires account verification ({code}).", code=code
         )
@@ -87,6 +100,11 @@ class DirectTransport:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         self._clients: dict[str, tuple[str, httpx.AsyncClient]] = {}
         self._clients_lock = asyncio.Lock()
+        # Risk control reacts to bursts: serialize every upstream stream per
+        # account and leave a gap between turns (overlapping streams are the
+        # classic trigger pattern).
+        self._pace_locks: dict[str, asyncio.Lock] = {}
+        self._next_allowed: dict[str, float] = {}
 
     def _create_client(self, account: Account) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -157,6 +175,7 @@ class DirectTransport:
             "device_platform": "web",
             "doubao_device_platform": "desktop",
             "language": "zh",
+            "os": "windows",
             "region": "CN",
             "sys_region": "CN",
             "pkg_type": "release_version",
@@ -169,19 +188,47 @@ class DirectTransport:
             "web_platform": "desktop",
             "use-olympus-account": "1",
             "client_platform": "pc_client",
-            "chromium_version": "147.0.7727.149",
+            # Keep the reported Chromium version consistent with the browser
+            # User-Agent; a UA/version mismatch is an identity risk signal.
+            "chromium_version": _chromium_version(account.user_agent),
             "channel": "win",
-            "fp": account.fingerprint or account.cookies.get('s_v_web_id') or f"verify_{device_id}",
+            # The fingerprint belongs to the current browser session. Importing
+            # or refreshing cookies can rotate s_v_web_id; sending the previous
+            # session's fingerprint makes upstream answer 710022004 even when
+            # the same account chats normally on the website.
+            "fp": account.cookies.get('s_v_web_id') or account.fingerprint or f"verify_{device_id}",
             "web_tab_id": str(uuid.uuid4()),
             "tz_name": "Asia/Shanghai",
         }
         if account.client_profile == 'web':
-            params.update(web_platform='browser', doubao_device_platform='web')
-            for key in ('client_platform', 'runtime', 'runtime_version'):
+            params.update(
+                web_platform='browser', doubao_device_platform='web',
+                device_platform='web',
+            )
+            # The official website only sends these params; extra desktop-only
+            # markers (chromium_version/channel/client_platform/runtime) are a
+            # bot signal and can trigger 710022004.
+            for key in ('client_platform', 'runtime', 'runtime_version',
+                        'chromium_version', 'channel'):
                 params.pop(key, None)
         return urlencode(sorted(params.items()))
 
     async def stream(
+        self, account: Account, payload: dict[str, Any]
+    ) -> AsyncIterator[dict[str, Any]]:
+        lock = self._pace_locks.setdefault(account.id, asyncio.Lock())
+        async with lock:
+            interval = max(0.0, float(self.settings.min_request_interval_seconds))
+            wait = self._next_allowed.get(account.id, 0.0) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                async for item in self._stream_unlocked(account, payload):
+                    yield item
+            finally:
+                self._next_allowed[account.id] = time.monotonic() + interval
+
+    async def _stream_unlocked(
         self, account: Account, payload: dict[str, Any]
     ) -> AsyncIterator[dict[str, Any]]:
         client = await self._client_for(account)
@@ -236,28 +283,32 @@ class DirectTransport:
             lines = response.aiter_lines().__aiter__()
             answer_ended_at = None
             received_event = False
+            loop = asyncio.get_running_loop()
+            idle = max(1.0, float(self.settings.request_timeout_seconds))
+            activity_deadline = loop.time() + idle
             while True:
                 try:
-                    if answer_ended_at is None:
-                        line = await anext(lines)
-                    else:
-                        remaining = 1.0-(asyncio.get_running_loop().time()-answer_ended_at)
-                        if remaining <= 0:
-                            return
-                        line = await asyncio.wait_for(anext(lines), remaining)
-                except asyncio.TimeoutError:
-                    # A completed answer without a reply-end frame must not
-                    # wait for the upstream's long heartbeat-only period.
+                    now = loop.time()
+                    wait = activity_deadline - now
                     if answer_ended_at is not None:
-                        return
-                    raise UpstreamError('上游响应等待超时。',code='upstream_timeout') from None
-                except StopAsyncIteration:
-                    if data:
-                        line = ''
+                        wait = min(wait, 1.0 - (now - answer_ended_at))
+                    if wait <= 0:
+                        raise asyncio.TimeoutError
+                    line = await asyncio.wait_for(anext(lines), wait)
+                except (asyncio.TimeoutError, StopAsyncIteration) as exc:
+                    if isinstance(exc, StopAsyncIteration):
+                        if data:
+                            line = ''
+                        elif received_event and answer_ended_at is None:
+                            raise UpstreamError('上游在完整结束标记之前断开响应。',code='upstream_incomplete_reply') from None
+                        else:
+                            return
                     else:
-                        if received_event and answer_ended_at is None:
-                            raise UpstreamError('上游在完整结束标记之前断开响应。',code='upstream_incomplete_reply')
-                        return
+                        # A completed answer without a reply-end frame must not
+                        # wait for the upstream's long heartbeat-only period.
+                        if answer_ended_at is not None:
+                            return
+                        raise UpstreamError('上游响应等待超时。',code='upstream_timeout') from None
                 if line.startswith("event:"):
                     event_name = line[6:].strip()
                     continue
@@ -271,6 +322,8 @@ class DirectTransport:
                 raw = '\n'.join(data).strip()
                 data = []
                 frame_event, event_name = event_name, ''
+                if frame_event and frame_event != 'SSE_HEARTBEAT':
+                    activity_deadline = loop.time() + idle
                 if raw == "[DONE]":
                     return
                 if not raw or raw == "{}":

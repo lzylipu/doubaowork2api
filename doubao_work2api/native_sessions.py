@@ -7,13 +7,90 @@ import time
 from collections import OrderedDict
 
 
-def history_hash(messages):
-    documents = [message.model_dump(exclude_none=True) for message in messages]
-    for document in documents:
-        if document.get('reasoning') == document.get('reasoning_content'):
-            document.pop('reasoning',None)
-    return hashlib.sha256(json.dumps(documents,
-        ensure_ascii=False, sort_keys=True, separators=(',',':')).encode()).hexdigest()
+def _message_part(message):
+    document = message.model_dump(exclude_none=True)
+    part = {'role': document.get('role', '')}
+    content = document.get('content')
+    if content not in (None, ''):
+        part['content'] = content
+    if document.get('name'):
+        part['name'] = document['name']
+    if document.get('tool_call_id'):
+        part['tool_call_id'] = document['tool_call_id']
+    calls = document.get('tool_calls')
+    if isinstance(calls, list) and calls:
+        part['tool_calls'] = [
+            {
+                'id': call.get('id'),
+                'name': (call.get('function') or {}).get('name'),
+                'arguments': (call.get('function') or {}).get('arguments'),
+            }
+            for call in calls
+            if isinstance(call, dict)
+        ]
+    return part
+
+
+def _digest(parts):
+    encoded = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
+def _merged_assistant_digest(parts):
+    merged: dict = {'role': 'assistant'}
+    contents = [part['content'] for part in parts if 'content' in part]
+    if contents:
+        merged['content'] = '\n\n'.join(contents)
+    names = [part['name'] for part in parts if 'name' in part]
+    if names:
+        merged['name'] = names[0]
+    calls = [call for part in parts for call in part.get('tool_calls', [])]
+    if calls:
+        merged['tool_calls'] = calls
+    return _digest([merged])
+
+
+def history_groups(messages):
+    """Digest history as logical turns.
+
+    Clients may send a tool-calling assistant turn either as one combined
+    message or as a text message followed by a tool-calls message. Grouping
+    consecutive assistant messages makes both forms validate against the same
+    stored history.
+    """
+    groups: list[str] = []
+    parts: list[dict] = []
+    for message in messages:
+        if message.role == 'assistant':
+            parts.append(_message_part(message))
+            continue
+        if parts:
+            groups.append(_merged_assistant_digest(parts))
+            parts = []
+        groups.append(_digest([_message_part(message)]))
+    if parts:
+        groups.append(_merged_assistant_digest(parts))
+    return groups
+
+
+def _match_prefix(groups, messages):
+    """Return the raw message index where the stored history ends."""
+    index = 0
+    for group in groups:
+        if index >= len(messages):
+            return None
+        if messages[index].role == 'assistant':
+            parts = []
+            while index < len(messages) and messages[index].role == 'assistant':
+                parts.append(_message_part(messages[index]))
+                index += 1
+            if _merged_assistant_digest(parts) != group:
+                return None
+        else:
+            if _digest([_message_part(messages[index])]) != group:
+                return None
+            index += 1
+    return index if index < len(messages) else None
 
 
 class NativeSessions:
@@ -30,9 +107,9 @@ class NativeSessions:
         revision = hashlib.sha256(json.dumps([account.cookies, account.device_id, account.web_id],
             sort_keys=True).encode()).hexdigest()
         if entry and entry['expires'] > time.monotonic() and entry['account'] == account.id and entry['revision'] == revision and entry['signature'] == signature:
-            count = entry['count']
-            if len(request.messages) > count and history_hash(request.messages[:count]) == entry['history']:
-                return entry, True
+            count = _match_prefix(entry['groups'], request.messages)
+            if count is not None:
+                return {**entry, 'count': count}, True
         self.entries.pop(key, None)
         return None, True
 
@@ -41,7 +118,7 @@ class NativeSessions:
             return
         revision = hashlib.sha256(json.dumps([account.cookies,account.device_id,account.web_id],sort_keys=True).encode()).hexdigest()
         self.entries[key] = {'account':account.id, 'revision':revision, 'signature':signature,
-            'history':history_hash(messages), 'count':len(messages), 'conversation_id':conversation_id,
+            'groups':history_groups(messages), 'conversation_id':conversation_id,
             'section_id':section_id, 'expires':time.monotonic()+self.ttl}
         self.entries.move_to_end(key)
         while len(self.entries) > self.limit:
