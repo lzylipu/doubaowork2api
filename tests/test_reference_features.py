@@ -441,3 +441,15 @@ def test_discovered_model_is_callable_through_authenticated_api(tmp_path, monkey
         assert response.json()['choices'][0]['message']['content'] == 'NEW_MODEL_OK'
         assert sent[0][0] == 'one' and sent[0][1]['model_item_key'] == 'new-native-model'
         assert sent[0][1]['reasoning_effort'] == 4
+
+
+def test_default_flash_alias_follows_latest_live_version(tmp_path):
+    from doubao_work2api.catalog import DEFAULT_MODEL_ID, ModelSpec
+    catalog = LiveCatalog(tmp_path)
+    newer = ModelSpec(id='person-deepseek-v4-1-flash-261214', name='DeepSeek V4.1 Flash',
+                      upstream_key='person-deepseek-v4-1-flash-261214')
+    catalog._models[newer.id] = newer
+    assert catalog.find(DEFAULT_MODEL_ID).id == 'person-deepseek-v4-1-flash-261214'
+    assert catalog.find('deepseek-v4.1-flash').id == 'person-deepseek-v4-1-flash-261214'
+    catalog.account_models = {'one': ['person-deepseek-v4-1-flash-261214']}
+    assert catalog.eligible_ids(DEFAULT_MODEL_ID, {'one'}) == {'one'}

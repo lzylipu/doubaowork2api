@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from .catalog import MODEL_CATALOG, ModelSpec, normalize_model, REASONING_LEVELS
+from .catalog import DEFAULT_MODEL_ID, MODEL_CATALOG, ModelSpec, normalize_model, REASONING_LEVELS
 from .errors import UnknownModelError, UpstreamError
 from .private_json import save_private_json
 from .upstream_admin import metadata_request, number
@@ -119,8 +119,20 @@ class LiveCatalog:
     def models(self):
         return tuple(self._models.values())
 
+    def latest_default_id(self):
+        ids = [model_id for model_id in self._models
+               if re.fullmatch(r'person-deepseek-v4-1-flash-\d+', model_id)]
+        return max(ids) if ids else DEFAULT_MODEL_ID
+
     def find(self, model):
-        return self._models.get(normalize_model(model))
+        key = normalize_model(model)
+        spec = self._models.get(key)
+        if spec is not None and key == DEFAULT_MODEL_ID and spec.id == DEFAULT_MODEL_ID:
+            # 上游升级 DeepSeek Flash 版本号（如 261017 -> 261214）后，默认别名自动跟到最新版。
+            latest = self._models.get(self.latest_default_id())
+            if latest is not None:
+                spec = latest
+        return spec
 
     def bind(self, request):
         spec = self.find(request.normalized_model)
@@ -150,6 +162,9 @@ class LiveCatalog:
         return self.status()
 
     def eligible_ids(self, model, account_ids=None):
+        spec = self.find(model)
+        if spec is not None:
+            model = spec.id
         # Previously unobserved models must only go to accounts that list them.
         if any(spec.id == model for spec in MODEL_CATALOG):
             return {account_id for account_id in account_ids if account_id not in self.account_models or model in self.account_models[account_id]} if account_ids is not None else None
