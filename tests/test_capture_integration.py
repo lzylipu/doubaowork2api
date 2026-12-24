@@ -207,7 +207,7 @@ async def test_desktop_capture_import_is_aligned_to_web_identity(tmp_path, monke
         async def get(self, *args, **kwargs):
             return FakeResponse()
 
-    monkeypatch.setattr("doubao_work2api.app.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     document = await _complete_import_document({
         "account": {

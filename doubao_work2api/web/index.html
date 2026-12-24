@@ -10,7 +10,7 @@
 <body>
   <div id="loginView" class="login-shell" hidden>
     <section class="login-story">
-      <span class="eyebrow">LOCAL CONTROL PLANE / 1.0.0</span>
+      <span class="eyebrow">LOCAL CONTROL PLANE</span>
       <h1>豆包工作版，<br><em>变成一条清晰的 API。</em></h1>
       <p>账号、模型、请求与用量都留在你自己的机器上。没有云端中转，也没有隐藏的凭证上报。</p>
       <div class="story-grid">
@@ -57,7 +57,7 @@
         </button>
       </nav>
       <div class="sidebar-foot">
-        <a href="https://github.com/niyouqianma/doubaowork2api" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/lzylipu/doubaowork2api" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
         <button type="button" id="logoutButton">退出控制台</button>
         <div class="runtime-line"><span class="status-dot"></span>API 服务运行中</div>
       </div>
@@ -73,7 +73,7 @@
           <div><h1 id="pageTitle">总览</h1><p id="pageDescription">账号、请求和网关状态一屏看完。</p></div>
         </div>
         <div class="topbar-actions">
-          <span class="version-pill" id="versionPill">v1.0.0</span>
+          <span class="version-pill" id="versionPill">v…</span>
           <span class="connection-pill" id="connectionState"><span class="status-dot"></span>已连接</span>
           <button type="button" id="autoRefreshButton" class="button ghost" aria-pressed="false">自动刷新 关</button>
           <button type="button" id="themeButton" class="icon-button" aria-label="切换主题">
@@ -266,8 +266,8 @@
                 <label class="field"><span>默认模型</span><select id="settingDefaultModel" required></select></label>
                 <label class="field"><span>请求超时（秒，大于 0）</span><input id="settingTimeout" type="number" min="0.1" step="any" required></label>
                 <label class="field"><span>故障冷却（秒，0 表示不冷却）</span><input id="settingCooldown" type="number" min="0" step="any" required></label>
-                <label class="field"><span>账号级并发上限</span><input id="settingAccountConcurrency" type="number" min="0" max="10" step="1" value="0" aria-describedby="accountConcurrencyHelp" required></label>
-                <p id="accountConcurrencyHelp" class="muted">0 = 不限（默认）；1～10 = 每个账号同时最多接几个请求。全部账号达到上限时不排队，返回繁忙提示；与每个 API Key 的并发限制分别生效。</p>
+                <label class="field"><span>账号级并发上限（在途请求数）</span><input id="settingAccountConcurrency" type="number" min="0" max="10" step="1" value="0" aria-describedby="accountConcurrencyHelp" required></label>
+                <p id="accountConcurrencyHelp" class="muted">0 = 不限（默认），后续请求排队等待；1～10 = 每个账号最多同时接收几个在途请求，超过直接返回繁忙。无论填多少，网关对同一账号同一时刻只向上游发送一个请求（稳定优先，不建议调高并发）；与每个 API Key 的并发限制分别生效。</p>
                 <p id="runtimeFeedback" class="form-feedback" role="status" hidden></p>
                 <button type="submit" class="button primary">保存运行配置</button>
               </form>
@@ -370,13 +370,14 @@
   <dialog id="importDialog" class="dialog dialog-wide" aria-labelledby="importTitle">
     <form id="importForm" method="dialog">
       <div class="dialog-heading"><div><span class="eyebrow">ACCOUNT INGEST</span><h2 id="importTitle">导入账号</h2></div><button type="button" class="icon-button" data-action="close-import" aria-label="关闭">×</button></div>
-      <p class="muted">Cookie 为必填（<em class="required-mark">*</em>），直接粘贴完整字符串，不限长度；其余字段均可选。多账号点「添加账号」逐行填写。</p>
+      <p class="muted">推荐顺序：<b>扫码添加</b>（最省事）→ <b>Windows 一键抓取脚本</b>（网关在服务器时）→ <b>手动粘贴网页 Cookie</b>。所有方式导入后都会校验登录态并统一转成网页会话身份。</p>
       <div class="button-row">
-        <button type="button" class="button secondary" data-action="add-import-row">＋ 添加账号</button>
+        <button type="button" class="button primary" data-action="qr-login">扫码添加账号</button>
         <label class="button secondary">从抓取文件导入 JSON<input type="file" id="importFile" accept=".json,application/json" multiple hidden></label>
         <a class="button ghost" href="/admin/capture/windows.zip" download>下载 Windows 一键抓取脚本</a>
+        <button type="button" class="button ghost" data-action="add-import-row">＋ 再填一个账号</button>
       </div>
-      <p class="muted small">Windows 电脑上解压抓取脚本，双击 capture-windows.cmd，粘贴豆包电脑版安装目录，自动抓取完整 Cookie 与设备标识；把导出的 JSON 文件在这里上传即可。</p>
+      <p class="muted small">Windows 电脑上解压抓取脚本，双击 capture-windows.cmd，按提示操作即可生成包含完整 Cookie 与设备标识的 JSON，再在这里上传。手动导入时 Cookie 为必填（<em class="required-mark">*</em>），至少包含 <code>sessionid</code> 或 <code>sessionid_ss</code>，建议直接粘贴完整 Cookie 字符串（含 <code>ttwid</code>、<code>s_v_web_id</code>、<code>passport_csrf_token</code>）；其余字段均可选。抓取与字段说明见 <a href="https://github.com/lzylipu/doubaowork2api/blob/main/docs/ACCOUNTS.md" target="_blank" rel="noopener noreferrer">账号凭据文档</a>。</p>
       <div id="importRows" class="import-rows"></div>
       <p id="importError" class="form-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" class="button ghost" data-action="close-import">取消</button><button type="submit" class="button primary">导入并保存</button></div>
@@ -387,7 +388,7 @@
     <form id="cookieForm">
       <div class="dialog-heading"><div><span class="eyebrow">COOKIE UPDATE</span><h2 id="cookieTitle">更新 Cookie</h2></div><button type="button" class="icon-button" data-close="cookieDialog" aria-label="关闭">×</button></div>
       <p id="cookieAccountInfo" class="muted small"></p>
-      <label class="field"><span>新的 Cookie <em class="required-mark">*</em></span><textarea id="cookieValue" rows="4" spellcheck="false" required placeholder="直接粘贴完整 Cookie 字符串（a=1; b=2; …），不限长度"></textarea></label>
+      <label class="field"><span>新的 Cookie <em class="required-mark">*</em></span><textarea id="cookieValue" rows="4" spellcheck="false" required placeholder="至少含 sessionid 或 sessionid_ss；建议粘贴完整 Cookie（含 ttwid、s_v_web_id、passport_csrf_token）"></textarea></label>
       <details class="field-details"><summary>更多（可选）</summary>
         <div class="field-grid field-grid-top">
           <label class="field"><span>设备 ID（device_id）</span><input id="cookieDeviceId" maxlength="200" spellcheck="false"></label>

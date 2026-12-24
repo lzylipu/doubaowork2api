@@ -1,5 +1,22 @@
 # 版本说明
 
+## v1.1.0 · 2026-12-25
+
+- **账号身份入口收口**：新增 `doubao_work2api/identity.py`，统一完成登录态校验与网页会话身份补全
+  （`client_profile=web`、`app_id=497858`、官网 `pc_version`/`web_id`、浏览器 UA、`fingerprint`、`identity_id`）。
+  手动粘贴、JSON/抓取包导入、更新 Cookie、扫码、浏览器登录与同机离线扫描现在走同一套规则。
+- **修复同机离线扫描绕过归一化**：此前 `/admin/accounts/scan-offline` 直接把电脑版身份写入账号池，
+  与「导入后统一转网页身份」不一致，可能触发 `710022004`；现在必须先归一化成功再落库，失败返回 409 且不保存。
+- 修复 Windows 离线扫描 Cookie 密钥重复 DPAPI 解密，并兼容 `%LOCALAPPDATA%\DoubaoWork\User Data`
+  与旧版 `%LOCALAPPDATA%\Doubao\User Data` 两个客户端数据目录。
+- **去复刻标志与元数据同步**：`pyproject.toml` 改为动态读取包版本，作者与仓库 URL 改为 `lzylipu`；
+  清除 README、网页仓库链接与页面内的 `1.0.0` 硬编码；保留 `THIRD_PARTY_NOTICES.md` 与 `licenses/` 中的第三方 MIT 许可声明。
+- 新增 `docs/ACCOUNTS.md`：统一说明「抓谁的 Cookie、去哪里抓、抓哪些字段、导入后如何应用、导出与稳定使用」；
+  README、API、部署、抓取文档与面板导入弹窗同步更新，移除过时的 `__tea_cache_tokens_1044603` 说明与虚假跨平台 CI 声明。
+- 面板导入弹窗补充推荐顺序（扫码 → Windows 抓取脚本 → 手动 Cookie）、扫码快捷入口与 Cookie 必含字段提示；
+  账号级并发帮助文案改为「在途请求数」，明确同账号上游始终串行、不会因调高上限而并发压榨。
+- 新增 `tests/test_v1_1_0.py`（9 条），覆盖网页身份归一化、登录态拒绝、离线扫描归一化/失败不落库、旧目录兼容、元数据一致性。
+
 ## v1.0.13 · 2026-12-25
 
 - **修复“回答只说一句就被截断”**：豆包工作模式会同时推送三路正文，其中 `STREAM_CHUNK` 的

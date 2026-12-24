@@ -264,7 +264,7 @@ function switchTab(tab, updateUrl = true) {
 function renderAll() {
   renderHistoryUsage();
   const config = state.config || {};
-  $("#versionPill").textContent = `v${config.version || "1.0.0"}`;
+  $("#versionPill").textContent = config.version ? `v${config.version}` : "v…";
   $("#baseUrl").textContent = `${location.origin}/v1`;
   $("#defaultModel").textContent = config.default_model || "—";
   $("#lastUpdated").textContent = `最后同步 ${new Date().toLocaleTimeString("zh-CN")}`;
@@ -665,7 +665,7 @@ function importRowTemplate() {
   return `
     <div class="import-row" data-import-row>
       <div class="import-row-head"><span data-row-label>账号 1</span><button type="button" class="button ghost small" data-action="remove-import-row">删除</button></div>
-      <label class="field"><span>Cookie <em class="required-mark">*</em></span><textarea data-field="cookie" rows="3" spellcheck="false" required placeholder="直接粘贴完整 Cookie 字符串（a=1; b=2; …），不限长度"></textarea></label>
+      <label class="field"><span>Cookie <em class="required-mark">*</em></span><textarea data-field="cookie" rows="3" spellcheck="false" required placeholder="至少含 sessionid 或 sessionid_ss；建议粘贴完整 Cookie（含 ttwid、s_v_web_id、passport_csrf_token）"></textarea></label>
       <div class="field-grid">
         <label class="field"><span>名称（可选）</span><input data-field="name" maxlength="128" placeholder="留空自动获取豆包昵称"></label>
         <label class="field"><span>备注（可选）</span><input data-field="remark" maxlength="512"></label>
@@ -771,7 +771,10 @@ document.addEventListener("click", (event) => {
   if (!target) return;
   const action = target.dataset.action;
   if (action === "refresh") withButton(target, "刷新中…", () => refresh());
-  if (action === 'qr-login') withButton(target, '获取中…', () => startQR());
+  if (action === 'qr-login') {
+    if ($("#importDialog").open) closeImport();
+    withButton(target, '获取中…', () => startQR());
+  }
   if (action === 'close-qr') closeQR();
   if (action === 'refresh-catalog') withButton(target, '同步中…', async () => {
     const account_id = [...state.selected][0];

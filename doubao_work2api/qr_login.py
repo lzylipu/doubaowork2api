@@ -1,7 +1,7 @@
 """Isolated passport QR sessions, using only official Doubao origins.
 
-Passport endpoint/query and QR status mapping adapted from yyydsz/doubao2api
-(MIT). See licenses/yyydsz-doubao2api-LICENSE.txt and THIRD_PARTY_NOTICES.md.
+Third-party attribution and MIT license text: see THIRD_PARTY_NOTICES.md and
+licenses/yyydsz-doubao2api-LICENSE.txt.
 """
 from __future__ import annotations
 

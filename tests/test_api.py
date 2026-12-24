@@ -222,7 +222,7 @@ def test_admin_login_checks_password(tmp_path) -> None:
 def test_scan_desktop_imports_account_without_exposing_cookie(
     tmp_path, monkeypatch
 ) -> None:
-    async def fake_scan(pool):
+    async def fake_scan(pool, **kwargs):
         account = await pool.upsert(
             {
                 "id": "desktop-scan",

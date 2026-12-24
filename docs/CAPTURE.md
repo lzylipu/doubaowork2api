@@ -4,6 +4,8 @@
 设备号与客户端版本。网关自身可以在同机直接点「离线扫描」，但如果网关跑在 NAS / 服务器 / Docker 里，
 就在 Windows 电脑上跑本抓取脚本，再把导出的 JSON 上传到面板即可。
 
+> 完整的导入方式对比、抓哪些 Cookie、字段如何统一应用，见 [ACCOUNTS.md](ACCOUNTS.md)。
+
 ## 步骤
 
 1. 在管理面板「账号 → 导入账号」点 **下载 Windows 一键抓取脚本**，得到 `doubao-capture-windows.zip`（也可以直接用仓库里的 `scripts/windows/`）。

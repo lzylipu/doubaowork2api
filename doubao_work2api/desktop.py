@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .accounts import Account, AccountPool
@@ -22,6 +23,8 @@ class DesktopScanResult:
 
 async def scan_desktop_account(
     pool: AccountPool,
+    *,
+    normalize: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
 ) -> DesktopScanResult:
     try:
         identity = await asyncio.to_thread(scan_offline_account)
@@ -43,6 +46,11 @@ async def scan_desktop_account(
         document["user_agent"] = identity.user_agent
     if cookies.get("s_v_web_id"):
         document["fingerprint"] = cookies["s_v_web_id"]
+    if normalize is not None:
+        # Same-machine scan used to bypass web-identity completion, unlike
+        # JSON/capture import. Normalize before upsert so the stored account is
+        # a verified web session rather than a stale desktop profile.
+        document = await normalize(document)
     account = await pool.upsert(document)
     return DesktopScanResult(
         account=account,

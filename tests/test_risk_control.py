@@ -101,7 +101,7 @@ def test_cookie_update_keeps_device_id_and_refreshes_web_context(tmp_path, monke
         async def get(self, *args, **kwargs):
             return FakeResponse()
 
-    monkeypatch.setattr("doubao_work2api.app.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     app = create_app(Settings(api_key="k", admin_password="p",
                               accounts_dir=tmp_path / "accounts", data_dir=tmp_path / "data"))
@@ -148,7 +148,7 @@ async def test_cookie_only_import_keeps_existing_device_id(tmp_path, monkeypatch
         async def get(self, *args, **kwargs):
             return FakeResponse()
 
-    monkeypatch.setattr("doubao_work2api.app.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     # Existing device id supplied -> preserved; web id comes from the page.
     document = await _complete_import_document({

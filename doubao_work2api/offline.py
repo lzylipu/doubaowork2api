@@ -33,7 +33,15 @@ def default_user_data_dir() -> Path:
     local_app_data = os.getenv("LOCALAPPDATA", "").strip()
     if not local_app_data:
         raise OfflineScanError("当前系统没有可用的 LOCALAPPDATA 目录。")
-    return Path(local_app_data) / "DoubaoWork" / "User Data"
+    root = Path(local_app_data)
+    # Newer installations use DoubaoWork; older builds used Doubao. Match the
+    # Windows capture script and probe both instead of failing with a false
+    # "client not logged in" error.
+    for relative in (Path("DoubaoWork") / "User Data", Path("Doubao") / "User Data"):
+        candidate = root / relative
+        if (candidate / "Default" / "Network" / "Cookies").is_file():
+            return candidate
+    return root / "DoubaoWork" / "User Data"
 
 
 def _profile_dir(user_data_dir: Path) -> Path:

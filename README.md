@@ -2,7 +2,7 @@
 
 将豆包工作模型接入 OpenAI 兼容客户端的自部署网关，提供账号池和 Web 管理面板。
 
-**v1.0.0** · **Python 3.10+** · **Windows / macOS / Linux**
+**版本见 [版本说明](CHANGELOG.md)** · **Python 3.10+** · **Windows / macOS / Linux**
 
 导入自己的账号后，网关直接请求豆包官方上游，不需要桌面客户端或浏览器常驻。
 管理员密码与模型 API Key 独立，账号凭证加密保存在本地。
@@ -12,7 +12,7 @@
 - **协议接入**：Chat Completions、Responses、流式与非流式返回。
 - **模型能力**：文本、图片输入、可见思考、函数工具桥接和结构化 JSON 输出校验。
 - **多轮对话**：完整历史转换、Responses 回放与压缩、账号粘滞和满足条件时的原生会话复用。
-- **账号管理**：扫码、浏览器登录、JSON 批量导入导出；支持搜索、错误码筛选、批量启停和定向测试。
+- **账号管理**：官方扫码、独立浏览器登录、Windows 一键抓取包、手动 Cookie/JSON 导入导出与同机离线扫描；所有入口统一校验并转成网页会话身份。支持搜索、错误码筛选、批量启停和定向测试。
 - **访问控制**：多 API Key、账号/模型白名单、Key 并发限制和账号并发设置。
 - **用量观察**：官方额度查询、请求耗时与首字、可用的官方 Token 数据或明确标记的估算；30 天历史日志和统计。
 - **自动化**：北京时间签到计划、手动执行和官方结果回查，明确展示未确认或需人工处理的状态。
@@ -21,12 +21,12 @@
 
 ## 快速开始
 
-从 [Releases](https://github.com/niyouqianma/doubaowork2api/releases) 下载源码包，或克隆仓库。
+从 [Releases](https://github.com/lzylipu/doubaowork2api/releases) 下载源码包，或克隆仓库。
 
 ### Windows
 
 ```powershell
-git clone https://github.com/niyouqianma/doubaowork2api.git
+git clone https://github.com/lzylipu/doubaowork2api.git
 cd doubaowork2api
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -39,7 +39,7 @@ python -m doubao_work2api
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/niyouqianma/doubaowork2api.git
+git clone https://github.com/lzylipu/doubaowork2api.git
 cd doubaowork2api
 python3 -m venv .venv
 . .venv/bin/activate
@@ -53,7 +53,19 @@ python -m doubao_work2api
 客户端填写 Base URL `http://127.0.0.1:18789/v1`，使用 API Key 调用模型。
 首次初始化读取环境变量，后续管理密码、Key 与设置保存在本地；Python 入口不会自动加载 `.env`。
 
-也可下载 Release 中的 wheel，执行 `python -m pip install /path/to/doubaowork2api-1.0.0-py3-none-any.whl`，
+### 导入账号怎么选
+
+推荐按下面的顺序选，越靠前越省事、字段越完整：
+
+1. **官方扫码**：面板「账号 → 扫码添加账号」，不复制 Cookie，服务端直接完成官方登录并写入网页身份。
+2. **独立浏览器登录**：服务所在机器有图形桌面时，点「浏览器登录」在临时 Chrome/Edge 窗口完成登录。
+3. **Windows 一键抓取包**：网关跑在服务器/NAS/Docker 时，在登录了豆包电脑版的 Windows 上运行面板下载的 `capture-windows.cmd`，把生成的 JSON 上传回面板。
+4. **手动粘贴网页 Cookie**：从已登录的 `www.doubao.com` 浏览器开发者工具复制完整 Cookie；至少包含 `sessionid` 或 `sessionid_ss`，其余设备上下文由导入流程向官网补全。
+5. **同机离线扫描**：网关本身运行在登录过豆包电脑版的同一台 Windows 上，点「离线扫描」（建议先退出客户端）。
+
+抓谁的、抓哪些 Cookie、每个字段怎么应用到上游，详见 [账号凭据、抓取与导入](docs/ACCOUNTS.md)。
+
+也可下载 Release 中的 wheel，执行 `python -m pip install /path/to/doubaowork2api-<版本号>-py3-none-any.whl`，
 设置同样的环境变量后启动。安装依赖需要联网，wheel 不捆绑 Python 运行时。
 
 ### Docker
@@ -108,6 +120,7 @@ Responses 客户端使用 `POST /v1/responses`：
 
 ## 文档
 
+- [账号凭据、抓取与导入](docs/ACCOUNTS.md)
 - [API 与配置](docs/API.md)
 - [部署、账号导入与备份](docs/DEPLOYMENT.md)
 - [Windows 一键抓取凭据](docs/CAPTURE.md)
@@ -115,10 +128,7 @@ Responses 客户端使用 `POST /v1/responses`：
 - [版本说明](CHANGELOG.md)
 - [来源与许可](THIRD_PARTY_NOTICES.md)
 
-## 致谢
+## 第三方许可与独立声明
 
-感谢 [yyydsz/doubao2api](https://github.com/yyydsz/doubao2api) 与
-[3294798852/doubao-work-gateway](https://github.com/3294798852/doubao-work-gateway)
-的协议研究和功能设计。适配范围及第三方许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-
-本项目是独立第三方工具，与豆包官方及上述项目没有隶属或官方合作关系。
+参考项目的来源说明和完整 MIT 许可原文统一放在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 `licenses/` 目录中。
+本项目是独立第三方工具，与豆包官方及上述项目没有隶属、合作或担保关系。

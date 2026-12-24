@@ -22,14 +22,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-import httpx
-
 from . import __version__
-from .accounts import AccountPool, parse_account_document
+from .accounts import AccountPool
 from .catalog import normalize_model
 from .config import Settings
 from .desktop import DesktopScanError, scan_desktop_account
-from .errors import AuthenticationError, GatewayError, ModelNotAllowedError, UpstreamError
+from .errors import AuthenticationError, GatewayError, ModelNotAllowedError
 from .logs import RequestLog
 from .models import ChatCompletionRequest, ChatMessage, ModelCard, ModelList
 from .security import SecurityStore
@@ -38,7 +36,8 @@ from .protocol import validate_request
 from .transport import DirectTransport, WEB_USER_AGENT
 from .benefits import BenefitsService
 from .live_catalog import LiveCatalog
-from .qr_login import QRLogin, web_context
+from .identity import complete_import_document, fetch_web_context
+from .qr_login import QRLogin
 from .sse import keepalive
 from .response_store import ResponseStore, response_owner
 from .routing import RoutingPolicy
@@ -66,82 +65,13 @@ class AccountImportRequest(BaseModel):
 
 
 async def _fetch_web_context(cookies: dict[str, str], user_agent: str) -> dict[str, Any]:
-    async with httpx.AsyncClient(cookies=cookies, follow_redirects=False, timeout=20,
-            headers={'User-Agent': user_agent, 'Referer': 'https://www.doubao.com/'}) as client:
-        response = await client.get('https://www.doubao.com/chat/')
-        if response.status_code != 200:
-            raise ValueError('豆包页面请求失败，请稍后重试。')
-        return web_context(response.text)
+    """Compatibility wrapper; tests and routes can still patch this symbol."""
+    return await fetch_web_context(cookies, user_agent)
 
 
 async def _complete_import_document(document: Any) -> Any:
-    """Fill web-session identity for imports (cookie-only or captured desktop).
-
-    Even when device_id/web_id already exist, the official page is consulted so
-    app_id / pc_version / client_profile / fingerprint match the cookie that is
-    actually being used. A captured desktop cookie without app_id used to be
-    sent as desktop profile with web aid and immediately returned 710022004.
-    """
-    if not isinstance(document, dict):
-        return document
-    account = parse_account_document(document)
-    merged = dict(document)
-    target = dict(merged['account']) if isinstance(merged.get('account'), dict) else dict(merged)
-    fingerprint = account.cookies.get('s_v_web_id') or ''
-    if fingerprint:
-        target['fingerprint'] = fingerprint
-    captured_desktop = str(target.get('client_profile') or '').strip().lower() == 'desktop'
-    user_agent = account.user_agent or WEB_USER_AGENT
-    if 'Samantha' in user_agent or 'Chrome/' not in user_agent:
-        # A web-session identity must not carry the desktop work-client UA
-        # (e.g. captured desktop package or an old desktop import).
-        user_agent = WEB_USER_AGENT
-    try:
-        async with httpx.AsyncClient(cookies=account.cookies, follow_redirects=False, timeout=20,
-                headers={'User-Agent': user_agent, 'Referer': 'https://www.doubao.com/'}) as client:
-            identity = await client.get('https://www.doubao.com/passport/account/info/v2/',
-                params={'aid': '582478', 'real_aid': '582478', 'account_sdk_source': 'web', 'sdk_version': '2.2.5'})
-            if identity.status_code != 200:
-                raise ValueError('豆包登录状态校验失败，请重新复制 Cookie。')
-            try:
-                user = identity.json().get('data', {})
-            except ValueError:
-                user = {}
-            uid = str(user.get('user_id_str') or user.get('user_id') or '') if isinstance(user, dict) else ''
-            if not uid.isdigit() or int(uid) <= 0:
-                raise ValueError('豆包返回未登录：Cookie 不完整或已过期，请重新登录后复制。')
-            context = await _fetch_web_context(account.cookies, user_agent)
-    except UpstreamError as exc:
-        raise ValueError(str(exc)) from None
-    except httpx.HTTPError:
-        # A completed import is a verified import. Callers that deliberately
-        # need an offline/unverified account must set complete_context=False
-        # instead of silently keeping a stale desktop identity here.
-        raise ValueError('无法连接豆包服务，请稍后重试；如需离线导入请显式关闭上下文补全。') from None
-    except ValueError:
-        # In particular, do not turn "upstream says not logged in" into a
-        # successful import merely because device_id/web_id were supplied.
-        raise
-    target.update({'cookies': account.cookies, **context, 'user_agent': user_agent,
-                   'fingerprint': fingerprint})
-    if not account.device_id or captured_desktop:
-        # Cookie-only import without a device id, or a captured desktop package
-        # (client device id from localStorage): use the official web id so the
-        # request looks like a browser session instead of a mismatched desktop.
-        target['device_id'] = context['web_id']
-    if not str(target.get('identity_id') or '').strip() and uid:
-        enterprise = str(user.get('passport_enterprise_user_type') or '0') if isinstance(user, dict) else '0'
-        target['identity_id'] = f'{uid}:{enterprise}'
-    if not str(target.get('name') or '').strip():
-        target['name'] = str(user.get('name') or '导入账号')[:128]
-    return _with_target(document, merged, target)
-
-
-def _with_target(document: dict, merged: dict, target: dict) -> dict:
-    if isinstance(merged.get('account'), dict):
-        merged['account'] = target
-        return merged
-    return target
+    """Compatibility wrapper around the shared canonical identity rules."""
+    return await complete_import_document(document, context_fetcher=_fetch_web_context)
 
 
 class AccountPatch(BaseModel):
@@ -790,8 +720,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/admin/accounts/scan-offline", dependencies=[Depends(require_admin)])
     async def scan_offline():
         try:
-            result = await scan_desktop_account(pool)
-        except DesktopScanError as exc:
+            result = await scan_desktop_account(pool, normalize=_complete_import_document)
+        except (DesktopScanError, ValueError) as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"created": result.created, "cookie_count": result.cookie_count,
                 "source": result.source, "account": result.account.public_dict()}

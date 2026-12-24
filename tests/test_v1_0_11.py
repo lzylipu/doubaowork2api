@@ -306,7 +306,7 @@ async def test_captured_desktop_import_switches_to_web_identity_and_browser_ua(t
         async def get(self, *args, **kwargs):
             return FakeResponse()
 
-    monkeypatch.setattr("doubao_work2api.app.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     document = {
         "id": "desk", "device_id": "desktop-device", "web_id": "desktop-web",
