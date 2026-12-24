@@ -18,12 +18,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
+import httpx
+
 from . import __version__
-from .accounts import AccountPool
+from .accounts import AccountPool, parse_account_document
 from .catalog import normalize_model
 from .config import Settings
 from .desktop import DesktopScanError, scan_desktop_account
-from .errors import AuthenticationError, GatewayError
+from .errors import AuthenticationError, GatewayError, UpstreamError
 from .logs import RequestLog
 from .models import ChatCompletionRequest, ChatMessage, ModelCard, ModelList
 from .security import SecurityStore
@@ -32,7 +34,7 @@ from .protocol import validate_request
 from .transport import DirectTransport
 from .benefits import BenefitsService
 from .live_catalog import LiveCatalog
-from .qr_login import QRLogin
+from .qr_login import QRLogin, web_context
 from .sse import keepalive
 from .response_store import ResponseStore, response_owner
 from .routing import RoutingPolicy
@@ -56,6 +58,52 @@ class PasswordRequest(BaseModel):
 class AccountImportRequest(BaseModel):
     account: dict[str, Any] | list[dict[str, Any]] | None = None
     accounts: list[dict[str, Any]] | None = None
+    complete_context: bool = False
+
+
+WEB_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36')
+
+
+async def _complete_import_document(document: Any) -> Any:
+    """Fill device context for cookie-only imports, like a browser login does."""
+    if not isinstance(document, dict):
+        return document
+    account = parse_account_document(document)
+    if account.device_id and account.web_id:
+        return document
+    user_agent = account.user_agent or WEB_USER_AGENT
+    try:
+        async with httpx.AsyncClient(cookies=account.cookies, follow_redirects=False, timeout=20,
+                headers={'User-Agent': user_agent, 'Referer': 'https://www.doubao.com/'}) as client:
+            identity = await client.get('https://www.doubao.com/passport/account/info/v2/',
+                params={'aid': '582478', 'real_aid': '582478', 'account_sdk_source': 'web', 'sdk_version': '2.2.5'})
+            if identity.status_code != 200:
+                raise ValueError('豆包登录状态校验失败，请重新复制 Cookie。')
+            try:
+                user = identity.json().get('data', {})
+            except ValueError:
+                user = {}
+            uid = str(user.get('user_id_str') or user.get('user_id') or '') if isinstance(user, dict) else ''
+            if not uid.isdigit() or int(uid) <= 0:
+                raise ValueError('豆包返回未登录：Cookie 不完整或已过期，请重新登录后复制。')
+            response = await client.get('https://www.doubao.com/chat/')
+            if response.status_code != 200:
+                raise ValueError('豆包页面请求失败，请稍后重试。')
+            context = web_context(response.text)
+    except UpstreamError as exc:
+        raise ValueError(str(exc)) from None
+    except httpx.HTTPError:
+        raise ValueError('无法连接豆包服务，请稍后重试。') from None
+    merged = dict(document)
+    target = dict(merged['account']) if isinstance(merged.get('account'), dict) else dict(merged)
+    target.update({'cookies': account.cookies, **context, 'user_agent': user_agent})
+    if not str(target.get('name') or '').strip():
+        target['name'] = str(user.get('name') or '导入账号')[:128]
+    if isinstance(merged.get('account'), dict):
+        merged['account'] = target
+        return merged
+    return target
 
 
 class AccountPatch(BaseModel):
@@ -652,6 +700,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for index, document in enumerate(documents, 1):
             before = {account.id for account in pool.accounts}
             try:
+                if payload.complete_context:
+                    document = await _complete_import_document(document)
                 account = await pool.upsert(document)
                 imported.append(account.id)
                 if account.id in before:

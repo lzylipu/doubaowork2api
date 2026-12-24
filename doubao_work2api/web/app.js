@@ -596,7 +596,7 @@ async function clearCooldown(id, button) {
 
 async function importAccounts(document) {
   const accounts = accountImportDocuments(document);
-  const result = await api("/admin/accounts/import", { method: "POST", body: JSON.stringify({ accounts }) });
+  const result = await api("/admin/accounts/import", { method: "POST", body: JSON.stringify({ accounts, complete_context: true }) });
   if (result.errors?.length) throw new Error(result.errors.join("；"));
   return result;
 }

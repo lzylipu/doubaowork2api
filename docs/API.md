@@ -21,7 +21,8 @@
 也可以使用 `"cookie": "sessionid=...; passport_csrf_token=..."`，或从浏览器
 导出的 cookie 数组。`device_id` 通常来自
 `localStorage.__tea_cache_tokens_1044603.user_unique_id`，`web_id` 来自同一
-对象的 `web_id`。
+对象的 `web_id`。只提供 Cookie 时，控制台的「导入账号」会自动向豆包校验登录
+身份并抓取设备上下文（`device_id`/`web_id` 等），无需手工填写。
 
 账号目录默认是 `accounts/`，已被 `.gitignore` 排除。不要把账号文件提交到
 GitHub，也不要贴到聊天中。
