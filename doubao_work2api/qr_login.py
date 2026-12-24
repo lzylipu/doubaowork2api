@@ -92,6 +92,7 @@ class QRSession:
     status: str = 'waiting'
     account_id: str = ''
     last_poll: float = 0
+    rate_limited: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def public(self, session_id):
@@ -184,8 +185,13 @@ class QRLogin:
             error_code = str(data.get('error_code', '0'))
             if error_code != '0':
                 if error_code == '2156':
-                    return session.public(session_id)
+                    session.rate_limited += 1
+                    if session.rate_limited <= 2:
+                        session.last_poll = time.monotonic() + 5
+                        return session.public(session_id)
+                    raise UpstreamError('豆包风控限流（2156）：同一 IP 请求过频，请等 15~30 秒后再点扫码登录。', code='qr_rate_limited')
                 raise UpstreamError(f"豆包扫码状态查询失败（{error_code}）：{data.get('description') or '未知错误'}", code='qr_upstream_error')
+            session.rate_limited = 0
             status = qr_status(data.get('status'))
             if status == 'confirmed':
                 redirect = data.get('redirect_url')
