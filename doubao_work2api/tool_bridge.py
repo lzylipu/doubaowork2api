@@ -124,6 +124,10 @@ def render_tool_instructions(
         "TOOL CALLING PROTOCOL",
         "The tools below are the only tools you may call. Tool execution is "
         "performed by the caller; never claim that a tool has already run.",
+        "Important: there is NO native function-calling channel here. Do not "
+        "invoke the functions through any built-in or native tool mechanism; "
+        "such calls fail with 'Function not found'. The only supported way to "
+        "call a tool is to write the JSON envelope below as ordinary assistant text.",
         mode,
         parallel_rule,
         "To call tools, return exactly one JSON object and no Markdown fence, "

@@ -24,6 +24,35 @@ def block(text, identifier='block'):
     return {'block_type':10000,'block_id':identifier,'content':{'text_block':{'text':text}}}
 
 
+def test_interleaved_patch_blocks_and_chunk_deltas_append_in_arrival_order():
+    parser = UpstreamTextParser()
+    events = [
+        {'_event': 'STREAM_CHUNK', 'meta': {'message_id': 'm1'}, 'patch_op': [
+            {'patch_type': 1, 'patch_value': {'content_block': [block('关于模型', 'answer')]}}]},
+        {'_event': 'STREAM_CHUNK', 'patch_op': [
+            {'patch_type': 1, 'patch_value': {'content_block': [block('，这一点先说明。', 'answer')]}}]},
+        {'_event': 'CHUNK_DELTA', 'text': '我能做这些事：'},
+        {'_event': 'STREAM_CHUNK', 'patch_op': [
+            {'patch_type': 1, 'patch_value': {'content_block': [block('写文档、做表格。', 'answer')]}}]},
+    ]
+    assert ''.join(text for event in events for kind, text in parser.feed(event)) == (
+        '关于模型，这一点先说明。我能做这些事：写文档、做表格。'
+    )
+
+
+def test_duplicate_delta_and_snapshot_do_not_repeat_text():
+    parser = UpstreamTextParser()
+    events = [
+        {'_event': 'STREAM_CHUNK', 'meta': {'message_id': 'm1'}, 'patch_op': [
+            {'patch_type': 1, 'patch_value': {'content_block': [block('ab')]}}]},
+        {'_event': 'CHUNK_DELTA', 'text': 'c'},
+        {'_event': 'CHUNK_DELTA', 'text': 'c'},
+        {'_event': 'FULL_MSG_NOTIFY', 'message': {'user_type': 2, 'message_id': 'm1',
+            'content': json.dumps([block('abc')])}},
+    ]
+    assert ''.join(text for event in events for kind, text in parser.feed(event)) == 'abc'
+
+
 def test_snapshot_delta_reconciliation_and_message_scoping():
     parser = UpstreamTextParser()
     events = [
