@@ -15,6 +15,8 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -112,12 +114,13 @@ async def _complete_import_document(document: Any) -> Any:
     except UpstreamError as exc:
         raise ValueError(str(exc)) from None
     except httpx.HTTPError:
-        if account.device_id and account.web_id:
-            return _with_target(document, merged, target)
-        raise ValueError('无法连接豆包服务，请稍后重试。') from None
+        # A completed import is a verified import. Callers that deliberately
+        # need an offline/unverified account must set complete_context=False
+        # instead of silently keeping a stale desktop identity here.
+        raise ValueError('无法连接豆包服务，请稍后重试；如需离线导入请显式关闭上下文补全。') from None
     except ValueError:
-        if account.device_id and account.web_id:
-            return _with_target(document, merged, target)
+        # In particular, do not turn "upstream says not logged in" into a
+        # successful import merely because device_id/web_id were supplied.
         raise
     target.update({'cookies': account.cookies, **context, 'user_agent': user_agent,
                    'fingerprint': fingerprint})
@@ -222,6 +225,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.browser_login = browser_login
     app.state.response_store = response_store
     app.mount("/ui-assets", StaticFiles(directory=WEB_DIR), name="ui-assets")
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_response(request: Request, exc: RequestValidationError):
+        if not request.url.path.startswith('/v1/'):
+            return await request_validation_exception_handler(request, exc)
+        errors = [
+            {key: error[key] for key in ('loc', 'msg', 'type') if key in error}
+            for error in exc.errors()
+        ]
+        first = errors[0] if errors else {}
+        location = first.get('loc') or ()
+        param = '.'.join(str(part) for part in location if part != 'body') or None
+        return JSONResponse(status_code=422, content={"error": {
+            "message": "Invalid request parameters.",
+            "type": "invalid_request_error",
+            "param": param,
+            "code": "invalid_request_error",
+            "details": errors,
+        }})
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -841,7 +863,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         existing = pool.find(account_id)
         if existing is None:
             raise KeyError(account_id)
-        document: dict[str, Any] = {"id": account_id, "cookie": payload.cookie}
+        document: dict[str, Any] = {
+            "id": account_id,
+            "cookie": payload.cookie,
+            # Let the common import path recognize an old desktop capture and
+            # convert it to a web identity instead of preserving mixed fields.
+            "client_profile": existing.client_profile,
+        }
         if payload.device_id:
             document["device_id"] = payload.device_id.strip()
         elif existing.device_id:
@@ -850,15 +878,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             document["device_id"] = existing.device_id
         if payload.web_id:
             document["web_id"] = payload.web_id.strip()
-        if not (document.get("device_id") and document.get("web_id")):
-            document = await _complete_import_document(document)
-        if isinstance(document, dict):
-            # Pasting a fresh cookie is an explicit recovery action: re-enable
-            # accounts that were auto-disabled after 401/710012001.
-            if isinstance(document.get("account"), dict):
-                document["account"].setdefault("enabled", True)
-            else:
-                document.setdefault("enabled", True)
+        # Cookie replacement always validates the new login state. Supplying
+        # device ids must not bypass validation; context completion also
+        # refreshes app_id/pc_version/web_id and aligns the browser UA.
+        document = await _complete_import_document(document)
+        # upsert() re-enables only accounts auto-disabled for 401/710012001;
+        # an admin's manual disable remains untouched.
         account = await pool.upsert(document)
         return {
             "ok": True,

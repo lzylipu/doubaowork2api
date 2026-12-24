@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from .errors import AccountBusyError, NoAvailableAccountError
+from .errors import AccountBusyError, NoAvailableAccountError, UpstreamChallengeError
 from .vault import AccountVault, FORMAT as VAULT_FORMAT
 
 logger = logging.getLogger(__name__)
@@ -328,19 +328,31 @@ class AccountPool:
                     raise NoAvailableAccountError(
                         "All configured Doubao accounts are disabled."
                     )
-                if any(account.failure_type for account in enabled):
-                    raise NoAvailableAccountError('账号需要重新登录或官网人工验证；处理后请复测指定账号。',code='account_requires_action')
+                # A usable account that is only at its concurrency cap is busy,
+                # even when another account happens to need verification.
                 if any(account.available for account in enabled):
                     raise AccountBusyError(
-                        f"All usable Doubao accounts are busy (per-account concurrency limit: {self.account_max_concurrent}); wait for an active request to finish or raise the cap."
+                        f"All usable Doubao accounts are busy (per-account concurrency limit: {self.account_max_concurrent}); wait for an active request to finish or raise the cap.",
+                        retry_after=10,
+                    )
+                challenged = [account for account in enabled if account.failure_type]
+                if challenged:
+                    now = time.time()
+                    account = min(challenged, key=lambda item: item.cooldown_until)
+                    wait = max(1, math.ceil(account.cooldown_until - now))
+                    raise UpstreamChallengeError(
+                        "账号需要官网人工验证；网关会在冷却结束后允许下一次探测。",
+                        code=account.error_code or "upstream_challenge",
+                        retry_after=wait,
                     )
                 wait = min(
                     max(1, math.ceil(account.cooldown_until - time.time()))
                     for account in enabled
                 )
-                raise NoAvailableAccountError(
+                raise AccountBusyError(
                     f"All enabled Doubao accounts are cooling down; retry in about {wait}s.",
                     code="account_cooling_down",
+                    retry_after=wait,
                 )
             preferred = next((account for account in candidates if account.id == preferred_id), None)
             if preferred is not None:

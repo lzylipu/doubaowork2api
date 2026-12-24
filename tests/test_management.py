@@ -20,7 +20,7 @@ def login(client):
 
 
 def add_account(client, account_id):
-    result = client.post("/admin/accounts/import", json={"account": {
+    result = client.post("/admin/accounts/import", json={"complete_context": False, "account": {
         "id": account_id, "device_id": "device-" + account_id, "web_id": "web",
         "cookies": {"sessionid": "credential-" + account_id},
     }})
@@ -134,6 +134,7 @@ def test_account_batch_export_import_round_trip(tmp_path):
         assert document["accounts"][0]["cookies"]["sessionid"] == "credential-one"
         assert "credential-one" not in client.get("/admin/accounts").text
         assert client.post("/admin/accounts/batch", json={"ids": ["one"], "action": "delete"}).status_code == 200
+        document["complete_context"] = False  # explicit offline backup restore
         assert client.post("/admin/accounts/import", json=document).status_code == 200
         one = next(item for item in client.get("/admin/accounts").json()["data"] if item["id"] == "one")
         assert not one["enabled"] and one["name"] == "First" and one["group"] == "shared"
@@ -241,7 +242,15 @@ def test_deleted_bound_account_does_not_broaden_key_access(tmp_path):
         assert app.state.pool.find("two").in_flight == 0
 
 
-def test_cookie_string_import_and_cookie_update(tmp_path):
+def test_cookie_string_import_and_cookie_update(tmp_path, monkeypatch):
+    async def verified(document):
+        return {
+            **document, "device_id": "d1", "web_id": "d1",
+            "client_profile": "web", "app_id": "497858",
+            "client_version": "3.51.3",
+        }
+
+    monkeypatch.setattr("doubao_work2api.app._complete_import_document", verified)
     app = create_app(configured(tmp_path))
     with TestClient(app) as client:
         login(client)
@@ -265,7 +274,7 @@ def test_cookie_string_import_and_cookie_update(tmp_path):
         assert account.cookies == {"sessionid": "second", "aid": "456", "s_v_web_id": "verify_new"}
         assert account.fingerprint == "verify_new"
         assert account.name == "主号" and account.remark == "备用"
-        assert account.device_id == "d1" and account.web_id == "w1"
+        assert account.device_id == "d1" and account.web_id == "d1"
         assert account.error_code == "" and account.last_error == ""
         assert client.post("/admin/accounts/missing/cookie", json={"cookie": "sessionid=x"}).status_code == 404
         assert client.post(f"/admin/accounts/{account_id}/cookie", json={"cookie": ""}).status_code == 422

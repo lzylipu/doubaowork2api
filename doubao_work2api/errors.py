@@ -9,11 +9,14 @@ class GatewayError(Exception):
     code = "upstream_error"
     retry_after: int | None = None
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(self, message: str, *, code: str | None = None,
+                 retry_after: int | None = None) -> None:
         super().__init__(message)
         self.message = message
         if code:
             self.code = code
+        if retry_after is not None:
+            self.retry_after = max(1, int(retry_after))
 
     def as_openai(self) -> dict[str, Any]:
         return {

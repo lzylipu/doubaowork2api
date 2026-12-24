@@ -132,6 +132,7 @@ def test_import_toggle_and_clear_cooldown(tmp_path) -> None:
             "/admin/accounts/import",
             headers=headers,
             json={
+                "complete_context": False,
                 "account": {
                     "id": "web-account",
                     "device_id": "device",

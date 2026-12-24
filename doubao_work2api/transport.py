@@ -181,7 +181,10 @@ class DirectTransport:
         # the desktop work client 582478. 1044603 is neither and was only ever
         # a fallback for accounts imported without a page context.
         default_aid = "497858" if profile == 'web' else "582478"
-        aid = account.app_id or self.settings.app_id or default_aid
+        aid = account.app_id or (default_aid if profile == 'web' else (self.settings.app_id or default_aid))
+        default_version = "3.51.3" if profile == 'web' else self.settings.pc_version
+        client_version = account.client_version or default_version
+        reported_ua = account.user_agent or (WEB_USER_AGENT if profile == 'web' else USER_AGENT)
         params = {
             "aid": aid,
             "real_aid": aid,
@@ -196,8 +199,8 @@ class DirectTransport:
             "sys_region": "CN",
             "pkg_type": "release_version",
             "version_code": "20800",
-            "pc_version": account.client_version or self.settings.pc_version,
-            "doubao_pc_version": account.client_version or self.settings.pc_version,
+            "pc_version": client_version,
+            "doubao_pc_version": client_version,
             "runtime": "web",
             "runtime_version": self.settings.runtime_version,
             "samantha_web": "1",
@@ -206,7 +209,7 @@ class DirectTransport:
             "client_platform": "pc_client",
             # Keep the reported Chromium version consistent with the browser
             # User-Agent; a UA/version mismatch is an identity risk signal.
-            "chromium_version": _chromium_version(account.user_agent),
+            "chromium_version": _chromium_version(reported_ua),
             "channel": "win",
             # The fingerprint belongs to the current browser session. Importing
             # or refreshing cookies can rotate s_v_web_id; sending the previous
@@ -243,6 +246,7 @@ class DirectTransport:
             raise AccountBusyError(
                 "Doubao account is still busy with another request; retry shortly.",
                 code="account_queue_timeout",
+                retry_after=10,
             ) from None
         try:
             wait = self._next_allowed.get(account.id, 0.0) - time.monotonic()
@@ -250,6 +254,14 @@ class DirectTransport:
                 await asyncio.sleep(wait)
             async for item in self._stream_unlocked(account, payload):
                 yield item
+        except httpx.RequestError as exc:
+            # Connect/TLS/read/write failures are upstream availability errors,
+            # not programming errors. Keep the public OpenAI error contract and
+            # let the service put the affected account into a short cooldown.
+            raise UpstreamError(
+                f"Doubao network request failed: {exc.__class__.__name__}.",
+                code="network_error",
+            ) from exc
         finally:
             self._next_allowed[account.id] = time.monotonic() + interval
             lock.release()
@@ -263,12 +275,15 @@ class DirectTransport:
             or account.cookies.get("passport_csrf_token_default")
             or ""
         )
+        reported_ua = account.user_agent or (
+            WEB_USER_AGENT if (account.client_profile or 'desktop') == 'web' else USER_AGENT
+        )
         headers = {
             "Accept": "text/event-stream",
             "Content-Type": "application/json",
             "Origin": self.settings.upstream_base,
             "Referer": f"{self.settings.upstream_base}/chat/",
-            "User-Agent": account.user_agent or USER_AGENT,
+            "User-Agent": reported_ua,
             "agw-js-conv": "str",
             "x-lgw-req-sdk-type": "3",
             "x-net-sdk-domain-dispatch": "1",

@@ -22,7 +22,7 @@ def setup(tmp_path):
 def seed(client):
     assert client.post("/admin/login", json={"password": "probe-admin"}).status_code == 200
     for account_id in ("one", "two"):
-        assert client.post("/admin/accounts/import", json={"account": {
+        assert client.post("/admin/accounts/import", json={"complete_context": False, "account": {
             "id": account_id, "device_id": "device-" + account_id, "web_id": "web",
             "cookies": {"sessionid": "private-cookie-" + account_id},
         }}).status_code == 200
@@ -101,7 +101,7 @@ def test_probe_rejects_missing_disabled_and_cooling_accounts(tmp_path):
         assert client.patch("/admin/accounts/one", json={"enabled": False}).status_code == 200
         assert client.post("/admin/accounts/one/test", json={}).status_code == 503
         app.state.pool.mark_cooldown(app.state.pool.find("two"), "test cooldown")
-        assert client.post("/admin/accounts/two/test").status_code == 503
+        assert client.post("/admin/accounts/two/test").status_code == 429
         assert not calls
 
 

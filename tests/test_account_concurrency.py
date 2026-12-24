@@ -109,17 +109,27 @@ async def test_admin_can_change_cap_during_active_requests_without_interrupting_
     payload = {"messages": [{"role": "user", "content": "synthetic"}]}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.post("/admin/login", json={"password": "synthetic-admin"})).status_code == 200
-        requests = [asyncio.create_task(client.post("/v1/chat/completions", headers={"Authorization": "Bearer synthetic-api"}, json=payload)) for _ in range(2)]
+        requests = [asyncio.create_task(client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer synthetic-api", "x-conversation-id": f"cap-{index}"},
+            json=payload,
+        )) for index in range(2)]
         try:
             for _ in requests:
                 await asyncio.wait_for(controlled.started.get(), timeout=2)
             assert (await client.put("/admin/config", json={"account_max_concurrent": 1})).status_code == 200
             assert app.state.pool.accounts[0].in_flight == 2
-            blocked = await client.post("/v1/chat/completions", headers={"Authorization": "Bearer synthetic-api"}, json=payload)
+            blocked = await client.post("/v1/chat/completions", headers={
+                "Authorization": "Bearer synthetic-api", "x-conversation-id": "cap-blocked",
+            }, json=payload)
             assert blocked.status_code == 429
             assert blocked.json()["error"]["code"] == "account_concurrency_limit"
             assert (await client.put("/admin/config", json={"account_max_concurrent": 3})).status_code == 200
-            requests.append(asyncio.create_task(client.post("/v1/chat/completions", headers={"Authorization": "Bearer synthetic-api"}, json=payload)))
+            requests.append(asyncio.create_task(client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer synthetic-api", "x-conversation-id": "cap-third"},
+                json=payload,
+            )))
             await asyncio.wait_for(controlled.started.get(), timeout=2)
             assert app.state.pool.accounts[0].in_flight == 3
             controlled.release.set()

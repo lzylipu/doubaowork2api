@@ -120,7 +120,7 @@ def test_responses_streaming_logs_success_not_interrupted(tmp_path):
     app.state.service.transport = Transport()
     with TestClient(app) as client:
         assert client.post("/admin/login", json={"password": "p"}).status_code == 200
-        assert client.post("/admin/accounts/import", json={"account": {
+        assert client.post("/admin/accounts/import", json={"complete_context": False, "account": {
             "id": "one", "device_id": "d", "web_id": "w",
             "cookies": {"sessionid": "secret"},
         }}).status_code == 200

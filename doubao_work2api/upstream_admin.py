@@ -1,6 +1,7 @@
 """Account-scoped official metadata requests; no browser or external relay."""
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
@@ -9,8 +10,8 @@ from typing import Any
 import httpx
 
 from .accounts import Account
-from .errors import UpstreamError
-from .transport import DirectTransport, USER_AGENT, classify_status, classify_body_error
+from .errors import AccountBusyError, UpstreamError
+from .transport import DirectTransport, USER_AGENT, WEB_USER_AGENT, classify_status, classify_body_error
 
 ROUTES = {
     'launch': '/alice/user/launch',
@@ -27,14 +28,27 @@ ROUTES = {
 async def metadata_request(transport: DirectTransport, account: Account,
                            route: str, body: dict | None = None) -> dict:
     client = await transport._client_for(account)
+    lock = transport._pace_locks.setdefault(account.id, asyncio.Lock())
+    wait_timeout = max(1.0, float(getattr(transport.settings, 'queue_wait_seconds', 60.0)))
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=wait_timeout)
+    except asyncio.TimeoutError:
+        raise AccountBusyError('账号正忙，额度/元数据查询未发送，请稍后重试。',
+                               code='account_queue_timeout', retry_after=10) from None
+    reported_ua = account.user_agent or (
+        WEB_USER_AGENT if (account.client_profile or 'desktop') == 'web' else USER_AGENT
+    )
     headers = {'Accept': 'application/json', 'Content-Type': 'application/json',
-               'User-Agent': account.user_agent or USER_AGENT,
+               'User-Agent': reported_ua,
                'Origin': transport.settings.upstream_base,
                'Referer': transport.settings.upstream_base + '/chat/', 'agw-js-conv': 'str'}
     csrf = account.cookies.get('passport_csrf_token') or account.cookies.get('passport_csrf_token_default')
     if csrf:
         headers['x-tt-passport-csrf-token'] = csrf
     try:
+        wait = transport._next_allowed.get(account.id, 0.0) - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
         async with client.stream('POST', transport.settings.upstream_base + ROUTES[route] + '?' + transport._query(account),
                                  headers=headers, json=body or {}, follow_redirects=False, timeout=25) as response:
             chunks = []
@@ -55,6 +69,11 @@ async def metadata_request(transport: DirectTransport, account: Account,
         raise UpstreamError('未能连接豆包元数据接口，请稍后重试。', code='metadata_not_sent') from None
     except httpx.RequestError:
         raise UpstreamError('连接豆包元数据接口失败，请稍后重试。', code='metadata_network_error') from None
+    finally:
+        transport._next_allowed[account.id] = time.monotonic() + max(
+            0.0, float(transport.settings.min_request_interval_seconds)
+        )
+        lock.release()
     if not isinstance(result, dict):
         raise UpstreamError('上游元数据格式已变化。', code='invalid_upstream_metadata')
     # Do not expose raw upstream error text, which can include private metadata.

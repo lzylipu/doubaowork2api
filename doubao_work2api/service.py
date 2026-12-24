@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import socket
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
@@ -14,6 +16,7 @@ from .accounts import Account, AccountPool
 from .catalog import DEFAULT_MODEL_ID, REASONING_LEVELS, request_model
 from .affinity import AccountAffinity
 from .errors import (
+    AccountBusyError,
     NoAvailableAccountError,
     UpstreamAuthError,
     UpstreamChallengeError,
@@ -72,6 +75,16 @@ class ChatService:
         self.affinity = AccountAffinity()
         self.native_sessions = NativeSessions()
         self.routing = RoutingPolicy()
+        # Serialize turns of the same logical conversation across account
+        # selection, native-session reservation and challenge retries. Without
+        # this, two overlapping turns both see no reusable native session and
+        # create two upstream conversations.
+        self._conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def _conversation_lock(self, key: str) -> asyncio.Lock:
+        # Active owners and waiters keep strong references; idle locks disappear
+        # automatically without racing a waiter during dictionary cleanup.
+        return self._conversation_locks.setdefault(key, asyncio.Lock())
 
     def prepare(self, request):
         if self.catalog is not None:
@@ -127,6 +140,8 @@ class ChatService:
         converted = self._converted_fragments(request, log_entry, allowed_ids)
         try:
             async for kind, text in converted:
+                if kind == "ready":
+                    continue
                 if kind == "content":
                     content.append(text)
                 elif kind == "tool_calls":
@@ -196,6 +211,8 @@ class ChatService:
                         model=request.normalized_model,
                         role="assistant",
                     ))
+                if kind == "ready":
+                    continue
                 if kind == "tool_calls":
                     has_tools = True
                     visible_output.append(json.dumps([call["function"] for call in text], ensure_ascii=False))
@@ -281,6 +298,12 @@ class ChatService:
         content: str | None = None
         async with aclosing(self._fragments_with_retry(request, log_entry, allowed_ids)) as fragments:
             async for kind, text in fragments:
+                if kind == "ready":
+                    # Internal preflight marker: let the HTTP/SSE layer emit
+                    # its role frame and heartbeat before a structured response
+                    # has enough text to validate or parse.
+                    yield kind, text
+                    continue
                 if kind == "content" and text:
                     has_answer = True
                 if bridge_enabled:
@@ -404,6 +427,41 @@ class ChatService:
         log_entry: RequestLogEntry | None,
         allowed_ids: set[str] | None = None,
     ) -> AsyncIterator[tuple[str, str]]:
+        affinity_key = self.affinity.key(request)
+        if not affinity_key:
+            async with aclosing(self._fragments_with_retry_inner(
+                request, log_entry, allowed_ids, affinity_key,
+            )) as fragments:
+                async for fragment in fragments:
+                    yield fragment
+            return
+        lock = self._conversation_lock(affinity_key)
+        settings = getattr(self.transport, 'settings', None)
+        wait_timeout = max(1.0, float(getattr(settings, 'queue_wait_seconds', 60.0)))
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=wait_timeout)
+        except asyncio.TimeoutError:
+            raise AccountBusyError(
+                "This conversation still has a request in flight; retry shortly.",
+                code="conversation_busy",
+                retry_after=10,
+            ) from None
+        try:
+            async with aclosing(self._fragments_with_retry_inner(
+                request, log_entry, allowed_ids, affinity_key,
+            )) as fragments:
+                async for fragment in fragments:
+                    yield fragment
+        finally:
+            lock.release()
+
+    async def _fragments_with_retry_inner(
+        self,
+        request: ChatCompletionRequest,
+        log_entry: RequestLogEntry | None,
+        allowed_ids: set[str] | None,
+        affinity_key: str,
+    ) -> AsyncIterator[tuple[str, str]]:
         sources = [
             part["image_url"]["url"] for message in request.messages if isinstance(message.content, list)
             for part in message.content if part.get("type") == "image_url"
@@ -420,7 +478,6 @@ class ChatService:
                 raise UnsupportedContentError("Total image data exceeds the 20 MiB request limit.")
             images.append(image)
         attempted: set[str] = set()
-        affinity_key = self.affinity.key(request)
         if self.catalog is not None and self.pool.accounts:
             catalog_ids = self.catalog.eligible_ids(request.normalized_model, {account.id for account in self.pool.accounts})
             if catalog_ids is not None:
@@ -458,26 +515,16 @@ class ChatService:
             emitted = False
             started_at = time.time()
             try:
-                # Retry 710022004 on the same account before marking a
-                # challenge: it is normally transient (see module constant).
-                for attempt, delay in enumerate((0.0, *CHALLENGE_RETRY_DELAYS)):
-                    if delay:
-                        await asyncio.sleep(delay)
-                        request._official_usage = None
-                        if self.request_log is not None and log_entry is not None:
-                            self.request_log.account(log_entry, account.id)
-                    try:
-                        async with aclosing(self._fragments(account, request, images)) as fragments:
-                            async for fragment in fragments:
-                                emitted = True
-                                if log_entry is not None and not log_entry.first_token_at and fragment[0] in {"content", "reasoning"} and fragment[1]:
-                                    log_entry.first_token_at = time.time()
-                                yield fragment
-                        break
-                    except UpstreamChallengeError:
-                        if emitted or attempt >= len(CHALLENGE_RETRY_DELAYS):
-                            raise
-                        continue
+                async with aclosing(self._fragments(account, request, images)) as fragments:
+                    async for fragment in fragments:
+                        # Readiness proves the upstream accepted the stream but
+                        # is not user-visible output; a following 710022004 may
+                        # still be retried safely.
+                        if fragment[0] != 'ready' and fragment[1]:
+                            emitted = True
+                        if log_entry is not None and not log_entry.first_token_at and fragment[0] in {"content", "reasoning"} and fragment[1]:
+                            log_entry.first_token_at = time.time()
+                        yield fragment
                 if not emitted:
                     raise UpstreamError(
                         "Doubao returned an empty response.", code="empty_response"
@@ -512,6 +559,8 @@ class ChatService:
                     self.pool.mark_challenge(account, exc.message, exc.code)
                 except Exception:
                     account.last_error = exc.message
+                remaining = max(1, int(account.cooldown_until - time.time() + 0.999))
+                exc.retry_after = remaining
                 # Never resend the same prompt from another account: a flagged
                 # account gets new conversations refused, and fanning out only
                 # spreads the flag across the pool.
@@ -557,13 +606,12 @@ class ChatService:
             model_key=request_model(request).upstream_key,
             workspace=workspace,
             device_name=account.device_name or socket.gethostname().upper(),
-            app_id=account.app_id or self.app_id,
+            app_id=account.app_id or ("497858" if (account.client_profile or 'desktop') == 'web' else self.app_id),
             device_id=account.device_id,
             images=uploaded,
         )
         if self.catalog is not None and account.id in self.catalog.bot_ids:
             payload['client_meta']['bot_id'] = self.catalog.bot_ids[account.id]
-        parser = UpstreamTextParser()
         affinity_key = self.affinity.key(request)
         signature = json.dumps([request.normalized_model,resolve_reasoning_effort(request),
             request.response_format,getattr(request,'verbosity',None),request.stop,
@@ -585,34 +633,68 @@ class ChatService:
             payload['option']['need_create_conversation'] = False
             payload['messages'][0]['content_block'][0]['content']['text_block']['text'] = render_prompt(tail)
             payload['client_meta']['local_conversation_id'] = ''
-        conversation_id = entry['conversation_id'] if entry else ''
-        section_id = entry['section_id'] if entry else ''
-        collected = {'content':[], 'reasoning':[]}
         complete = False
+        emitted = False
         try:
-            async with aclosing(self.transport.stream(account, payload)) as events:
-                async for event in events:
-                    billing = official_usage(event)
-                    if billing:
-                        request._official_usage = billing
-                    ack = event.get('ack_client_meta')
-                    if isinstance(ack,dict):
-                        conversation_id = ack.get('conversation_id') or conversation_id
-                        section_id = ack.get('section_id') or section_id
-                    if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {3,'3'}:
-                        complete = True
-                    for kind, text in parser.feed(event):
-                        if text:
-                            collected[kind].append(text)
-                            yield kind, text
-            if reserved and complete and conversation_id:
-                # Save only after the response conversion succeeds; the upper
-                # layer knows the client-visible text and tool calls.
-                request._native_save = {
-                    'key': affinity_key, 'account': account, 'signature': signature,
-                    'messages': list(request.messages), 'conversation_id': conversation_id,
-                    'section_id': section_id,
-                }
+            # Retry only 710022004, before any model text, with the exact same
+            # upstream payload. Reservation and payload construction happen
+            # once so retries cannot turn one logical turn into several chats.
+            for attempt, delay in enumerate((0.0, *CHALLENGE_RETRY_DELAYS)):
+                if delay:
+                    await asyncio.sleep(delay)
+                parser = UpstreamTextParser()
+                conversation_id = entry['conversation_id'] if entry else ''
+                section_id = entry['section_id'] if entry else ''
+                request._official_usage = None
+                first_event = True
+                try:
+                    async with aclosing(self.transport.stream(account, payload)) as events:
+                        async for event in events:
+                            if first_event:
+                                first_event = False
+                                # DirectTransport classifies an initial
+                                # STREAM_ERROR before yielding it. Reaching this
+                                # point is therefore a useful preflight signal
+                                # for the HTTP layer, even before visible text.
+                                yield 'ready', ''
+                            billing = official_usage(event)
+                            if billing:
+                                request._official_usage = billing
+                            ack = event.get('ack_client_meta')
+                            if isinstance(ack,dict):
+                                conversation_id = ack.get('conversation_id') or conversation_id
+                                section_id = ack.get('section_id') or section_id
+                            if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {3,'3'}:
+                                complete = True
+                            for kind, text in parser.feed(event):
+                                if text:
+                                    emitted = True
+                                    yield kind, text
+                    if reserved and complete and conversation_id:
+                        # Save only after response conversion succeeds; the
+                        # upper layer knows client-visible text and tool calls.
+                        request._native_save = {
+                            'key': affinity_key, 'account': account, 'signature': signature,
+                            'messages': list(request.messages), 'conversation_id': conversation_id,
+                            'section_id': section_id,
+                        }
+                    break
+                except UpstreamChallengeError as exc:
+                    if emitted or exc.code != '710022004' or attempt >= len(CHALLENGE_RETRY_DELAYS):
+                        raise
+                    if conversation_id and not entry:
+                        # Do not mutate the object already handed to Transport:
+                        # it represents the sent attempt. Build the retry from
+                        # an identical copy and continue the acknowledged chat.
+                        payload = copy.deepcopy(payload)
+                        payload['client_meta'].update(
+                            conversation_id=conversation_id,
+                            last_section_id=section_id,
+                            local_conversation_id='',
+                        )
+                        payload['option']['need_create_conversation'] = False
+                        payload['ext']['sub_conv_firstmet_type'] = '0'
+                    continue
         finally:
             if reserved:
                 self.native_sessions.release(affinity_key,invalidate=not complete)

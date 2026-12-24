@@ -129,7 +129,7 @@ def test_stream_challenge_returns_429_with_retry_after(tmp_path):
             "messages": [{"role": "user", "content": "hi"}], "stream": True,
         })
         assert response.status_code == 429
-        assert response.headers["retry-after"] == "15"
+        assert response.headers["retry-after"] == "1800"
         body = response.json()
         assert body["error"]["type"] == "rate_limit_error"
         assert body["error"]["code"] == "710022004"
