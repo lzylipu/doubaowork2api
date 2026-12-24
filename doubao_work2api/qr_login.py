@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urljoin
 import httpx
 
 from .errors import UpstreamError
-from .transport import USER_AGENT
+from .transport import WEB_USER_AGENT
 
 PASSPORT = 'https://accounts.doubao.com/passport/web/'
 QR_PARAMS = {'aid': '582478', 'language': 'zh', 'next': 'https://www.doubao.com/',
@@ -109,7 +109,7 @@ class QRLogin:
         self.sessions: dict[str, QRSession] = {}
         self.client_factory = client_factory or (lambda: httpx.AsyncClient(
             http2=True, follow_redirects=False, timeout=25,
-            headers={'User-Agent': USER_AGENT, 'Referer': 'https://www.doubao.com/'}))
+            headers={'User-Agent': WEB_USER_AGENT, 'Referer': 'https://www.doubao.com/'}))
 
     async def _get(self, session, url, params=None):
         if not trusted_url(url):
@@ -224,7 +224,7 @@ class QRLogin:
                 account = await self.pool.upsert({'id': 'doubao-' + hashlib.sha256(identity_id.encode()).hexdigest()[:24],
                     'identity_id': identity_id, 'cookies': cookies,
                     'device_id': context['web_id'], **context,
-                    'name': str(user.get('name') or '扫码账号')[:128], 'user_agent': USER_AGENT,
+                    'name': str(user.get('name') or '扫码账号')[:128], 'user_agent': WEB_USER_AGENT,
                     'fingerprint': cookies.get('s_v_web_id', '')})
                 session.account_id = account.id
                 session.token = ''

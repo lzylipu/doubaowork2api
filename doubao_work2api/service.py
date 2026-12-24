@@ -43,6 +43,11 @@ from .image_upload import upload_image, ImageUploadError
 from .request_contract import enforce_contract, validate_tool_arguments, estimate_tokens
 from .output_budget import OutputBudget
 
+# Short same-account backoff for 710022004 (risk-control verify). The official
+# desktop client resends immediately and usually gets a normal answer on the
+# next request, so give the account a few chances before parking it for 30 min.
+CHALLENGE_RETRY_DELAYS = (0.8, 1.5, 3.0)
+
 
 class ChatService:
     def __init__(
@@ -132,7 +137,7 @@ class ChatService:
                     reasoning.append(text)
             answer = "".join(content)
             if not answer and not tool_calls and finish_reason != "length":
-                raise UpstreamError("Doubao returned an empty response.")
+                raise UpstreamError("Doubao returned an empty response.", code="empty_response")
             output_text = answer + "".join(reasoning)
             if tool_calls:
                 output_text += json.dumps([call["function"] for call in tool_calls], ensure_ascii=False)
@@ -178,15 +183,19 @@ class ChatService:
         visible_output: list[str] = []
         reasoning_output: list[str] = []
         converted = self._converted_fragments(request, log_entry, allowed_ids)
+        role_sent = False
         try:
-            yield sse_data(
-                chunk_payload(
-                    request_id=request_id,
-                    model=request.normalized_model,
-                    role="assistant",
-                )
-            )
             async for kind, text in converted:
+                if not role_sent:
+                    # Emit the role chunk only once upstream produced data, so
+                    # pre-stream failures (no account, 710022004, 401) surface
+                    # as a real HTTP status instead of 200 + in-band error.
+                    role_sent = True
+                    yield sse_data(chunk_payload(
+                        request_id=request_id,
+                        model=request.normalized_model,
+                        role="assistant",
+                    ))
                 if kind == "tool_calls":
                     has_tools = True
                     visible_output.append(json.dumps([call["function"] for call in text], ensure_ascii=False))
@@ -210,6 +219,12 @@ class ChatService:
                         **{field: text},
                     )
                 )
+            if not role_sent:
+                yield sse_data(chunk_payload(
+                    request_id=request_id,
+                    model=request.normalized_model,
+                    role="assistant",
+                ))
             yield sse_data(
                 chunk_payload(
                     request_id=request_id,
@@ -369,6 +384,13 @@ class ChatService:
             ]
             added.append(ChatMessage(role='assistant', content=None, tool_calls=normalized))
         if not added:
+            # Reasoning-only / empty-prose turns can still be reused: the
+            # stored prefix is just the conversation up to this turn.
+            self.native_sessions.save(
+                state['key'], state['account'], state['signature'],
+                state['messages'],
+                state['conversation_id'], state['section_id'],
+            )
             return
         self.native_sessions.save(
             state['key'], state['account'], state['signature'],
@@ -436,12 +458,26 @@ class ChatService:
             emitted = False
             started_at = time.time()
             try:
-                async with aclosing(self._fragments(account, request, images)) as fragments:
-                    async for fragment in fragments:
-                        emitted = True
-                        if log_entry is not None and not log_entry.first_token_at and fragment[0] in {"content", "reasoning"} and fragment[1]:
-                            log_entry.first_token_at = time.time()
-                        yield fragment
+                # Retry 710022004 on the same account before marking a
+                # challenge: it is normally transient (see module constant).
+                for attempt, delay in enumerate((0.0, *CHALLENGE_RETRY_DELAYS)):
+                    if delay:
+                        await asyncio.sleep(delay)
+                        request._official_usage = None
+                        if self.request_log is not None and log_entry is not None:
+                            self.request_log.account(log_entry, account.id)
+                    try:
+                        async with aclosing(self._fragments(account, request, images)) as fragments:
+                            async for fragment in fragments:
+                                emitted = True
+                                if log_entry is not None and not log_entry.first_token_at and fragment[0] in {"content", "reasoning"} and fragment[1]:
+                                    log_entry.first_token_at = time.time()
+                                yield fragment
+                        break
+                    except UpstreamChallengeError:
+                        if emitted or attempt >= len(CHALLENGE_RETRY_DELAYS):
+                            raise
+                        continue
                 if not emitted:
                     raise UpstreamError(
                         "Doubao returned an empty response.", code="empty_response"
@@ -476,7 +512,10 @@ class ChatService:
                     self.pool.mark_challenge(account, exc.message, exc.code)
                 except Exception:
                     account.last_error = exc.message
-                last_error = exc
+                # Never resend the same prompt from another account: a flagged
+                # account gets new conversations refused, and fanning out only
+                # spreads the flag across the pool.
+                raise
             except UpstreamRateLimitError as exc:
                 self.affinity.forget(affinity_key)
                 if emitted:

@@ -16,6 +16,7 @@ import httpx
 from .accounts import Account
 from .config import Settings
 from .errors import (
+    AccountBusyError,
     UpstreamAuthError,
     UpstreamChallengeError,
     UpstreamError,
@@ -28,6 +29,15 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/2.36.11"
+)
+
+# A plain browser UA for accounts whose identity is a web session (QR login,
+# browser login, cookie paste). Sending the desktop work-client UA with a web
+# `aid`/`pc_version` mixes two identities.
+WEB_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/147.0.0.0 Safari/537.36"
 )
 
 
@@ -80,7 +90,7 @@ def classify_body_error(payload: dict[str, Any]) -> None:
         raise UpstreamRateLimitError(
             f"Doubao account is rate limited ({code}).", code=code
         )
-    if code in {"710022004", "712010702"}:
+    if code in {"710022004", "710010702"}:
         raise UpstreamChallengeError(
             f"Doubao requires account verification ({code}).", code=code
         )
@@ -166,9 +176,15 @@ class DirectTransport:
 
     def _query(self, account: Account) -> str:
         device_id = account.device_id
+        profile = account.client_profile or 'desktop'
+        # Surface-specific aid defaults: the official web page reports 497858,
+        # the desktop work client 582478. 1044603 is neither and was only ever
+        # a fallback for accounts imported without a page context.
+        default_aid = "497858" if profile == 'web' else "582478"
+        aid = account.app_id or self.settings.app_id or default_aid
         params = {
-            "aid": account.app_id or self.settings.app_id,
-            "real_aid": account.app_id or self.settings.app_id,
+            "aid": aid,
+            "real_aid": aid,
             "device_id": device_id,
             "tea_uuid": device_id,
             "web_id": account.web_id,
@@ -200,7 +216,7 @@ class DirectTransport:
             "web_tab_id": str(uuid.uuid4()),
             "tz_name": "Asia/Shanghai",
         }
-        if account.client_profile == 'web':
+        if profile == 'web':
             params.update(
                 web_platform='browser', doubao_device_platform='web',
                 device_platform='web',
@@ -217,16 +233,26 @@ class DirectTransport:
         self, account: Account, payload: dict[str, Any]
     ) -> AsyncIterator[dict[str, Any]]:
         lock = self._pace_locks.setdefault(account.id, asyncio.Lock())
-        async with lock:
-            interval = max(0.0, float(self.settings.min_request_interval_seconds))
+        interval = max(0.0, float(self.settings.min_request_interval_seconds))
+        wait_timeout = max(1.0, float(getattr(self.settings, 'queue_wait_seconds', 60.0)))
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=wait_timeout)
+        except asyncio.TimeoutError:
+            # Do not let a second request hang silently behind a long stream:
+            # fail fast with a retryable 429 instead of looking "stuck".
+            raise AccountBusyError(
+                "Doubao account is still busy with another request; retry shortly.",
+                code="account_queue_timeout",
+            ) from None
+        try:
             wait = self._next_allowed.get(account.id, 0.0) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
-            try:
-                async for item in self._stream_unlocked(account, payload):
-                    yield item
-            finally:
-                self._next_allowed[account.id] = time.monotonic() + interval
+            async for item in self._stream_unlocked(account, payload):
+                yield item
+        finally:
+            self._next_allowed[account.id] = time.monotonic() + interval
+            lock.release()
 
     async def _stream_unlocked(
         self, account: Account, payload: dict[str, Any]
@@ -244,7 +270,6 @@ class DirectTransport:
             "Referer": f"{self.settings.upstream_base}/chat/",
             "User-Agent": account.user_agent or USER_AGENT,
             "agw-js-conv": "str",
-            "last-event-id": "undefined",
             "x-lgw-req-sdk-type": "3",
             "x-net-sdk-domain-dispatch": "1",
             "x-request-id": str(uuid.uuid4()),

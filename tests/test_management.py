@@ -245,7 +245,7 @@ def test_cookie_string_import_and_cookie_update(tmp_path):
     app = create_app(configured(tmp_path))
     with TestClient(app) as client:
         login(client)
-        result = client.post("/admin/accounts/import", json={"accounts": [
+        result = client.post("/admin/accounts/import", json={"complete_context": False, "accounts": [
             {"cookie": "sessionid=first; aid=123", "name": "主号", "remark": "备用"},
         ]})
         assert result.status_code == 200 and result.json()["created"] == 1
@@ -278,7 +278,7 @@ def test_import_rejects_updating_busy_credentials(tmp_path):
         add_account(client, "one")
         account = app.state.pool.find("one")
         account.in_flight = 1
-        response = client.post("/admin/accounts/import", json={"account": {
+        response = client.post("/admin/accounts/import", json={"complete_context": False, "account": {
             "id": "one", "cookies": {"sessionid": "replacement"},
         }})
         assert response.status_code == 200

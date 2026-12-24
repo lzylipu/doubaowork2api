@@ -182,6 +182,7 @@ def test_import_accepts_account_arrays(tmp_path) -> None:
             "/admin/accounts/import",
             headers=headers,
             json={
+                "complete_context": False,
                 "account": [
                     {
                         "id": "one",

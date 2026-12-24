@@ -7,6 +7,7 @@ class GatewayError(Exception):
     status_code = 502
     error_type = "upstream_error"
     code = "upstream_error"
+    retry_after: int | None = None
 
     def __init__(self, message: str, *, code: str | None = None) -> None:
         super().__init__(message)
@@ -41,6 +42,7 @@ class AccountBusyError(NoAvailableAccountError):
     status_code = 429
     error_type = "rate_limit_error"
     code = "account_concurrency_limit"
+    retry_after = 10
 
 
 class UnknownModelError(GatewayError):
@@ -54,6 +56,15 @@ class UnknownModelError(GatewayError):
         )
 
 
+class ModelNotAllowedError(GatewayError):
+    status_code = 403
+    error_type = "invalid_request_error"
+    code = "model_not_allowed"
+
+    def __init__(self) -> None:
+        super().__init__("此 API Key 无权调用该模型。")
+
+
 class UpstreamAuthError(GatewayError):
     status_code = 401
     error_type = "upstream_authentication_error"
@@ -64,12 +75,17 @@ class UpstreamRateLimitError(GatewayError):
     status_code = 429
     error_type = "rate_limit_error"
     code = "upstream_rate_limited"
+    retry_after = 30
 
 
 class UpstreamChallengeError(GatewayError):
-    status_code = 403
-    error_type = "upstream_challenge"
+    # 710022004 is a transient risk-control verify decision: the official
+    # desktop client simply resends and the next request usually passes.
+    # Report it as retryable (429) instead of a permanent-looking 403.
+    status_code = 429
+    error_type = "rate_limit_error"
     code = "upstream_challenge"
+    retry_after = 15
 
 
 class UpstreamError(GatewayError):

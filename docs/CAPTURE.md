@@ -43,3 +43,7 @@ capture-windows.cmd --upload http://192.168.1.10:18789 --password 管理员密�
 - Cookie 与 `device_id`、`web_id`、UA、版本号是一套身份，缺一项或混用会触发 `710022004`。
   导入时不要把不同浏览器的 Cookie 拼到同一个账号上，也不要在更新 Cookie 时改动 `device_id`。
 - `s_v_web_id`（会话指纹 `fp`）会随 Cookie 一起更新，网关已自动同步。
+- 抓取包里的电脑版身份（`app_id=582478`、`SamanthaDoubao` UA、`client_device_info` 设备号）只用于证明登录态；
+  导入后网关会统一转成网页会话身份（`app_id=497858`、官网 `pc_version`、浏览器 UA、`device_id=web_id`）再发请求。
+  因此不要手工把电脑版字段再写回账号，也不要把桌面 UA 单独改回去。
+- 如果账号已在官网/客户端被要求安全验证（`710022004`），重新抓取或重新登录都不会解除，需要先在官方客户端完成验证。

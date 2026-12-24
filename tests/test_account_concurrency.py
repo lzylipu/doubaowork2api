@@ -78,7 +78,9 @@ async def test_stream_holds_capacity_until_closed(tmp_path):
     service, transport, pool = make_service(tmp_path, 1)
     request = ChatCompletionRequest(messages=[{"role": "user", "content": "synthetic"}], stream=True)
     stream = service.stream(request)
-    await anext(stream)  # Role event precedes account selection.
+    # The role event is emitted lazily together with the first upstream
+    # fragment, so account selection + transport start happen before anext()
+    # returns.
     next_chunk = asyncio.create_task(anext(stream))
     try:
         await asyncio.wait_for(transport.started.get(), timeout=2)

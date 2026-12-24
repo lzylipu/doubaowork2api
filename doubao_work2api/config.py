@@ -23,10 +23,11 @@ class Settings:
     request_timeout_seconds: float = 180.0
     cooldown_seconds: int = 60
     challenge_cooldown_seconds: int = 1800
-    min_request_interval_seconds: float = 1.0
+    min_request_interval_seconds: float = 1.5
+    queue_wait_seconds: float = 60.0
     account_max_concurrent: int = 0
     default_model: str = DEFAULT_MODEL_ID
-    app_id: str = "1044603"
+    app_id: str = ""
     pc_version: str = "2.36.11"
     runtime_version: str = "3.45.3"
     model_key: str = "person-deepseek-v4-1-flash-261017"
@@ -56,12 +57,15 @@ class Settings:
                 "DOUBAO_WORK_CHALLENGE_COOLDOWN_SECONDS", 1800
             ),
             min_request_interval_seconds=float(
-                os.getenv("DOUBAO_WORK_MIN_INTERVAL_SECONDS", "1.0")
+                os.getenv("DOUBAO_WORK_MIN_INTERVAL_SECONDS", "1.5")
+            ),
+            queue_wait_seconds=float(
+                os.getenv("DOUBAO_WORK_QUEUE_WAIT_SECONDS", "60")
             ),
             default_model=os.getenv(
                 "DOUBAO_WORK_DEFAULT_MODEL", DEFAULT_MODEL_ID
             ).strip(),
-            app_id=os.getenv("DOUBAO_WORK_APP_ID", "1044603").strip(),
+            app_id=os.getenv("DOUBAO_WORK_APP_ID", "").strip(),
             pc_version=os.getenv(
                 "DOUBAO_WORK_PC_VERSION", "2.36.11"
             ).strip(),

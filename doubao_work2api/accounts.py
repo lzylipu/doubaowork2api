@@ -49,7 +49,7 @@ class Account:
 
     @property
     def failure_type(self):
-        if self.error_code in {'403','412','710022004','712010702'}:
+        if self.error_code in {'403','412','710022004','710010702'}:
             # A challenge pauses the account for a cooldown instead of locking
             # it until a human clicks something. Once the cooldown expires the
             # next request probes upstream again (one request, not a burst).
@@ -440,6 +440,16 @@ class AccountPool:
             for name in ("name", "remark", "group", "enabled", "device_name", 'identity_id', 'app_id', 'client_profile', 'client_version', 'fingerprint', 'user_agent'):
                 if name in document:
                     setattr(candidate, name, getattr(incoming, name))
+            # A fresh cookie is the user's explicit action after a session
+            # expired (the account was auto-disabled on 401/710012001).
+            # Re-enable it unless the document explicitly says otherwise or an
+            # admin disabled the account by hand (no auth error recorded).
+            auth_disabled = (
+                not existing.enabled
+                and existing.error_code in {"401", "710012001"}
+            )
+            if "enabled" not in document and incoming.cookies != existing.cookies and auth_disabled:
+                candidate.enabled = True
             candidate.clear_error()
             self._persist_update(existing, candidate)
             return existing

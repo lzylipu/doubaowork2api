@@ -97,8 +97,8 @@ class BenefitsService:
                     pass
             return result
         except GatewayError as exc:
-            result = {'day': today(), 'status': 'verification' if exc.code in {'403', '412', '710022004', '710022002', '712010702'} else 'error',
-                      'message': '上游要求人工验证，请在豆包官网处理。' if exc.code in {'403', '412', '710022004', '710022002', '712010702'} else '签到查询失败，稍后可重试或回查。',
+            result = {'day': today(), 'status': 'verification' if exc.code in {'403', '412', '710022004', '710022002', '710010702'} else 'error',
+                      'message': '上游要求人工验证，请在豆包官网处理。' if exc.code in {'403', '412', '710022004', '710022002', '710010702'} else '签到查询失败，稍后可重试或回查。',
                       'code': exc.code, 'updated_at': time.time()}
             self._record(account_id, checkin=result)
             return result
@@ -192,7 +192,7 @@ class BenefitsService:
         if code == '710010702':
             return finish('manual_required', '官方签到返回 710010702，可能要求官方活动页 SDK 参数；请在官方客户端完成签到后回查。',
                           code=code, query_only=True)
-        if code in {'403','412','710022004','710022002','712010702'}:
+        if code in {'403','412','710022004','710022002','710010702'}:
             return finish('verification', '官方要求人工验证，请先在豆包官网处理后回查签到状态。', code=code, query_only=True)
         if attempt['outcome'] == 'not_sent':
             return finish('error', '连接建立失败，本次签到请求未发送；网络恢复后可重试。', code=code)

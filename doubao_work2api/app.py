@@ -27,13 +27,13 @@ from .accounts import AccountPool, parse_account_document
 from .catalog import normalize_model
 from .config import Settings
 from .desktop import DesktopScanError, scan_desktop_account
-from .errors import AuthenticationError, GatewayError, UpstreamError
+from .errors import AuthenticationError, GatewayError, ModelNotAllowedError, UpstreamError
 from .logs import RequestLog
 from .models import ChatCompletionRequest, ChatMessage, ModelCard, ModelList
 from .security import SecurityStore
 from .service import ChatService
 from .protocol import validate_request
-from .transport import DirectTransport
+from .transport import DirectTransport, WEB_USER_AGENT
 from .benefits import BenefitsService
 from .live_catalog import LiveCatalog
 from .qr_login import QRLogin, web_context
@@ -60,11 +60,7 @@ class PasswordRequest(BaseModel):
 class AccountImportRequest(BaseModel):
     account: dict[str, Any] | list[dict[str, Any]] | None = None
     accounts: list[dict[str, Any]] | None = None
-    complete_context: bool = False
-
-
-WEB_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                  '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36')
+    complete_context: bool = True
 
 
 async def _fetch_web_context(cookies: dict[str, str], user_agent: str) -> dict[str, Any]:
@@ -94,6 +90,10 @@ async def _complete_import_document(document: Any) -> Any:
         target['fingerprint'] = fingerprint
     captured_desktop = str(target.get('client_profile') or '').strip().lower() == 'desktop'
     user_agent = account.user_agent or WEB_USER_AGENT
+    if 'Samantha' in user_agent or 'Chrome/' not in user_agent:
+        # A web-session identity must not carry the desktop work-client UA
+        # (e.g. captured desktop package or an old desktop import).
+        user_agent = WEB_USER_AGENT
     try:
         async with httpx.AsyncClient(cookies=account.cookies, follow_redirects=False, timeout=20,
                 headers={'User-Agent': user_agent, 'Referer': 'https://www.doubao.com/'}) as client:
@@ -112,6 +112,8 @@ async def _complete_import_document(document: Any) -> Any:
     except UpstreamError as exc:
         raise ValueError(str(exc)) from None
     except httpx.HTTPError:
+        if account.device_id and account.web_id:
+            return _with_target(document, merged, target)
         raise ValueError('无法连接豆包服务，请稍后重试。') from None
     except ValueError:
         if account.device_id and account.web_id:
@@ -185,7 +187,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     browser_login = BrowserLogin(pool)
     response_store = ResponseStore(settings.data_dir)
     service = ChatService(
-        pool, transport, model_key=settings.model_key, app_id=settings.app_id,
+        pool, transport, model_key=settings.model_key, app_id=settings.app_id or "582478",
         workspace_root=settings.data_dir / "workspaces",
         default_model=settings.default_model, request_log=request_log,
     )
@@ -268,15 +270,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(GatewayError)
     async def gateway_error_handler(_: Request, exc: GatewayError):
-        return JSONResponse(status_code=exc.status_code, content=exc.as_openai())
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+        return JSONResponse(status_code=exc.status_code, content=exc.as_openai(), headers=headers)
+
+    def _request_error(request: Request, status: int, message: str, code: str) -> JSONResponse:
+        if request.url.path.startswith("/v1"):
+            return JSONResponse(status_code=status, content={"error": {
+                "message": message, "type": "invalid_request_error",
+                "param": None, "code": code,
+            }})
+        return JSONResponse(status_code=status, content={"detail": message})
 
     @app.exception_handler(ValueError)
-    async def invalid_value_handler(_: Request, exc: ValueError):
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    async def invalid_value_handler(request: Request, exc: ValueError):
+        return _request_error(request, 400, str(exc), "invalid_request")
 
     @app.exception_handler(KeyError)
-    async def missing_handler(_: Request, exc: KeyError):
-        return JSONResponse(status_code=404, content={"detail": "指定对象不存在。"})
+    async def missing_handler(request: Request, exc: KeyError):
+        return _request_error(request, 404, "指定对象不存在。", "not_found")
 
     @app.get("/health")
     async def health():
@@ -307,7 +318,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         catalog.bind(payload)
         allowed_models = {normalize_model(model) for model in key["models"]}
         if allowed_models and payload.normalized_model not in allowed_models:
-            raise HTTPException(403, "此 API Key 无权调用该模型。")
+            raise ModelNotAllowedError()
         return validate_request(payload)
 
     async def reserve_key(key: dict):
@@ -343,15 +354,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "key_id": key["id"],
         }
         if payload.stream:
+            source = service.stream(payload, **options)
+            iterator = source.__aiter__()
+            try:
+                # Pull the first chunk before committing the HTTP response so
+                # failures that happen before any upstream output (no account,
+                # 710022004, 401, busy) return a real status code + Retry-After
+                # instead of 200 with an in-band error frame.
+                first_chunk = await anext(iterator)
+            except StopAsyncIteration:
+                await source.aclose()
+                await release()
+                raise GatewayError("Doubao stream ended without output.", code="empty_response")
+            except BaseException:
+                await source.aclose()
+                await release()
+                raise
+
             async def chunks():
                 try:
-                    async with aclosing(service.stream(payload, **options)) as stream:
-                        async for chunk in stream:
-                            yield chunk
+                    yield first_chunk
+                    async for chunk in iterator:
+                        yield chunk
                 except GatewayError as exc:
                     yield "data: " + json.dumps(exc.as_openai(), ensure_ascii=False) + "\n\n"
                     yield "data: [DONE]\n\n"
                 finally:
+                    await source.aclose()
                     await release()
             return StreamingResponse(
                 keepalive(chunks()), media_type="text/event-stream", background=BackgroundTask(release),
@@ -823,6 +852,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             document["web_id"] = payload.web_id.strip()
         if not (document.get("device_id") and document.get("web_id")):
             document = await _complete_import_document(document)
+        if isinstance(document, dict):
+            # Pasting a fresh cookie is an explicit recovery action: re-enable
+            # accounts that were auto-disabled after 401/710012001.
+            if isinstance(document.get("account"), dict):
+                document["account"].setdefault("enabled", True)
+            else:
+                document.setdefault("enabled", True)
         account = await pool.upsert(document)
         return {
             "ok": True,

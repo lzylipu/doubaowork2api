@@ -431,8 +431,8 @@ def test_discovered_model_is_callable_through_authenticated_api(tmp_path, monkey
     app.state.service.transport = Transport()
     with TestClient(app) as client:
         client.post('/admin/login',json={'password':'test-password'})
-        client.post('/admin/accounts/import',json={'account':{'id':'one','cookies':{'sessionid':'fake-one'}}})
-        client.post('/admin/accounts/import',json={'account':{'id':'two','cookies':{'sessionid':'fake-two'}}})
+        client.post('/admin/accounts/import',json={'complete_context':False,'account':{'id':'one','cookies':{'sessionid':'fake-one'}}})
+        client.post('/admin/accounts/import',json={'complete_context':False,'account':{'id':'two','cookies':{'sessionid':'fake-two'}}})
         assert client.post('/admin/catalog/refresh',json={'account_id':'one'}).status_code == 200
         key = client.post('/admin/keys',json={'name':'dynamic','models':['new-native-model']}).json()['key']
         headers = {'Authorization':'Bearer '+key}
