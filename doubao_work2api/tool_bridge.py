@@ -134,11 +134,14 @@ def render_tool_instructions(
         "call a tool is to write the JSON envelope below as ordinary assistant text.",
         mode,
         parallel_rule,
-        "To call tools, return exactly one JSON object and no Markdown fence, "
-        "commentary, or text outside it. Use this exact shape:",
+        "To call tools, write the JSON envelope below as ordinary assistant "
+        "text, with no Markdown fence. You may put one brief sentence of "
+        "progress before the envelope. Use this exact shape:",
         _ENVELOPE_START
         + '[{"name":"<declared function name>","arguments":"<JSON object string>"}]'
         + ',"content":null}',
+        "Put parallel calls in the same tool_calls array (at most "
+        f"{_MAX_PARALLEL_CALLS}); never repeat the same call. "
         "Each arguments value must be a JSON-encoded object string, not a JSON "
         "object. If there is no call, return ordinary text and do not emit the "
         "envelope. Never invent a tool name or call a tool not listed below.",
