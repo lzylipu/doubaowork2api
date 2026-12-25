@@ -68,8 +68,9 @@ python -m doubao_work2api
 
 抓谁的、抓哪些 Cookie、每个字段怎么应用到上游，详见 [账号凭据、抓取与导入](docs/ACCOUNTS.md)。
 
-也可下载 Release 中的 wheel，执行 `python -m pip install /path/to/doubaowork2api-<版本号>-py3-none-any.whl`，
-设置同样的环境变量后启动。安装依赖需要联网，wheel 不捆绑 Python 运行时。
+Release 提供源码压缩包和 `v1.4.0` 说明，不捆绑 wheel；需要 wheel 时可在仓库目录自行构建：
+`python -m pip wheel . -w dist`，然后 `python -m pip install dist/doubaowork2api-<版本号>-py3-none-any.whl`。
+安装依赖需要联网，wheel 不捆绑 Python 运行时。
 
 ### Docker
 
