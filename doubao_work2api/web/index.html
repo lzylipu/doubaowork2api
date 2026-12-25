@@ -273,8 +273,8 @@
               </form>
               <h3>转发策略</h3>
               <form id="routingForm" class="form-stack">
-                <label class="check-label"><input id="nativeSessions" type="checkbox"><span>复用已验证的上游原生会话</span></label>
-                <p class="muted small">仅历史、账号、Key 和模型一致时复用；不匹配、工具/图片请求及并发冲突会发送完整历史。</p>
+                <label class="check-label"><input id="nativeSessions" type="checkbox"><span>复用已验证的上游原生会话（实验，默认关闭）</span></label>
+                <p class="muted small">只对纯文本请求尝试复用，工具调用轮、图片请求始终新建会话。上游续接不稳定时可能返回 710020702，网关会自动熔断该模型并改用新会话重试一次；为稳定起见建议保持关闭。</p>
                 <label class="field"><span>大请求阈值（字节，0 关闭）</span><input id="largeRequestBytes" type="number" min="0" max="16777216" step="1" required></label>
                 <label class="field"><span>每账号窗口内大请求上限（0 关闭）</span><input id="largeRequestBudget" type="number" min="0" max="1000" step="1" required></label>
                 <label class="field"><span>大请求统计窗口（秒）</span><input id="largeRequestWindow" type="number" min="1" max="86400" step="1" required></label>

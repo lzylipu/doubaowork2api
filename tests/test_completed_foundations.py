@@ -121,6 +121,7 @@ async def test_official_usage_reaches_api_and_persistent_log(tmp_path,stream):
 
 async def test_native_reuse_requires_exact_history_key_model_account_and_completion(tmp_path):
     service,sent = await make_service(tmp_path)
+    service.routing.configure({'native_sessions': True})
     messages = [{'role':'user','content':'hello'}]
     await service.complete(ChatCompletionRequest(messages=messages,session_id='s'),key_id='key-a')
     history = messages+[{'role':'assistant','content':'OK'},{'role':'user','content':'next'}]

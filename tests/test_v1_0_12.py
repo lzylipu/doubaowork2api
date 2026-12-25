@@ -40,6 +40,7 @@ def make_service(tmp_path, transport, *, cap=1):
         pool, transport, model_key="unused", app_id="582478",
         workspace_root=tmp_path / "work",
     )
+    service.routing.configure({"native_sessions": True})
     return service, pool
 
 

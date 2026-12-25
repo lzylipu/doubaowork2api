@@ -43,6 +43,9 @@ async def make_service(tmp_path, replies):
                 yield event
 
     service = ChatService(pool, Transport(), model_key="unused", app_id="test", workspace_root=tmp_path)
+    # Even with the experimental switch enabled, tool-calling turns must not
+    # continue a native conversation (upstream 710020702).
+    service.routing.configure({"native_sessions": True})
     return service, sent
 
 
@@ -54,7 +57,7 @@ def prompt_text(payload):
     return payload["messages"][0]["content_block"][0]["content"]["text_block"]["text"]
 
 
-async def test_tool_turn_reuses_native_conversation_and_sends_only_tail(tmp_path):
+async def test_tool_turn_always_creates_fresh_conversation_with_full_history(tmp_path):
     reply = "我来看一下目录。\n" + envelope()
     service, sent = await make_service(tmp_path, [reply, "看到文件了。"])
     first = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "ORIGINAL QUESTION"}]
@@ -76,17 +79,17 @@ async def test_tool_turn_reuses_native_conversation_and_sends_only_tail(tmp_path
         key_id="key-a",
     )
     payload = sent[1][1]
-    assert payload["option"]["need_create_conversation"] is False
-    assert payload["client_meta"]["conversation_id"] == "native-one"
-    assert payload["client_meta"]["last_section_id"] == "section-one"
+    assert payload["option"]["need_create_conversation"] is True
+    assert payload["client_meta"]["conversation_id"] == ""
+    assert payload["client_meta"]["last_section_id"] == ""
     text = prompt_text(payload)
-    assert "ORIGINAL QUESTION" not in text
-    assert "SYS" not in text
+    assert "ORIGINAL QUESTION" in text
+    assert "SYS" in text
     assert "a.txt" in text
-    assert second["gateway_context"]["native_session_reused"] is True
+    assert second["gateway_context"]["native_session_reused"] is False
 
 
-async def test_tool_turn_reuse_accepts_split_assistant_history(tmp_path):
+async def test_tool_turn_with_split_assistant_history_also_starts_fresh(tmp_path):
     reply = "我来看一下目录。\n" + envelope()
     service, sent = await make_service(tmp_path, [reply, "done"])
     first = [{"role": "user", "content": "ORIGINAL"}]
@@ -105,7 +108,7 @@ async def test_tool_turn_reuse_accepts_split_assistant_history(tmp_path):
         ChatCompletionRequest(messages=history, tools=TOOLS, session_id="s"),
         key_id="key-a",
     )
-    assert sent[1][1]["option"]["need_create_conversation"] is False
+    assert sent[1][1]["option"]["need_create_conversation"] is True
 
 
 async def test_changed_tool_set_starts_new_native_conversation(tmp_path):

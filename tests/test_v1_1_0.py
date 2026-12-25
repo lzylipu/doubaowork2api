@@ -250,4 +250,5 @@ def test_project_metadata_and_branding_are_consistent():
     assert "1.0.0" not in readme and "1.0.0" not in index
     assert "docs/ACCOUNTS.md" in readme
     assert (ROOT / "docs" / "ACCOUNTS.md").is_file()
-    assert __version__ == "1.1.0"
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## v{__version__}" in changelog

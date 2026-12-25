@@ -75,11 +75,25 @@ class ChatService:
         self.affinity = AccountAffinity()
         self.native_sessions = NativeSessions()
         self.routing = RoutingPolicy()
+        # Upstream 710020702 ("system error") has been observed when trying to
+        # continue a native Doubao conversation.  Remember the affected model
+        # for a while and stop attempting native continuation for it.
+        self._native_reuse_blocked_until: dict[str, float] = {}
         # Serialize turns of the same logical conversation across account
         # selection, native-session reservation and challenge retries. Without
         # this, two overlapping turns both see no reusable native session and
         # create two upstream conversations.
         self._conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def _native_reuse_allowed(self, model: str) -> bool:
+        expires = self._native_reuse_blocked_until.get(model, 0.0)
+        if expires and expires <= time.monotonic():
+            self._native_reuse_blocked_until.pop(model, None)
+            return True
+        return not expires
+
+    def _suspend_native_reuse(self, model: str) -> None:
+        self._native_reuse_blocked_until[model] = time.monotonic() + 1800
 
     def _conversation_lock(self, key: str) -> asyncio.Lock:
         # Active owners and waiters keep strong references; idle locks disappear
@@ -594,6 +608,7 @@ class ChatService:
                     'invalid_upstream_snapshot', 'invalid_upstream_metadata',
                     'upstream_frame_too_large', 'stream_error',
                     'upstream_stream_error', 'network_error',
+                    '710020702',
                 }
                 seconds = 0 if code in transient or isinstance(exc, OSError) else min(5, self.pool.cooldown_seconds)
                 self.pool.mark_cooldown(account, str(exc), error_code=code, seconds=seconds)
@@ -632,11 +647,22 @@ class ChatService:
             request.max_tokens,request.max_completion_tokens,
             getattr(request,'tools',None),getattr(request,'tool_choice',None),
             getattr(request,'parallel_tool_calls',None)],sort_keys=True,default=str)
-        # Tool turns can reuse the native conversation too: the tool protocol
-        # lives in the conversation's first message, so later turns only send
-        # the new tool results instead of creating another Doubao chat.
-        eligible = self.routing.config['native_sessions'] and not images
+        # Tool-calling turns must always create a fresh Doubao conversation.
+        # Sending only the tool-result tail into an existing native chat was
+        # followed by upstream 710020702 (system error) after ~35s and broke
+        # every agent retry.  Plain-text native reuse remains an opt-in
+        # experiment (off by default) and is suspended for 30 minutes for a
+        # model as soon as upstream reports 710020702 on a reused branch.
+        has_tools = bool(getattr(request, 'tools', None))
+        eligible = (
+            bool(self.routing.config['native_sessions'])
+            and not images
+            and not has_tools
+            and not request._probe_mode
+            and self._native_reuse_allowed(request.normalized_model)
+        )
         entry, reserved = self.native_sessions.reserve(affinity_key,account,request,signature) if eligible else (None,False)
+        fresh_payload = copy.deepcopy(payload)
         reserved_branch = entry.get('conversation_id', '') if entry else ''
         if eligible:
             request._native_save = None
@@ -650,10 +676,15 @@ class ChatService:
             payload['client_meta']['local_conversation_id'] = ''
         complete = False
         emitted = False
+        drop_reserved_branch = False
+        midstream_retries = 0
         try:
-            # Retry only 710022004, before any model text, with the exact same
-            # upstream payload. Reservation and payload construction happen
-            # once so retries cannot turn one logical turn into several chats.
+            # Retry 710022004 before any model text with the exact same upstream
+            # payload.  A reused native branch answered with 710020702 before
+            # visible output is dropped and retried once as a fresh chat; a
+            # fresh chat that fails the same way gets one fresh retry too.
+            # Never cool the account for 710020702: it is a stream/system
+            # failure, not an account ban.
             for attempt, delay in enumerate((0.0, *CHALLENGE_RETRY_DELAYS)):
                 if delay:
                     await asyncio.sleep(delay)
@@ -743,6 +774,39 @@ class ChatService:
                         payload['option']['need_create_conversation'] = False
                         payload['ext']['sub_conv_firstmet_type'] = '0'
                     continue
+                except UpstreamError as exc:
+                    # Preserve any buffered answer text before deciding whether
+                    # the failure is safe to retry.
+                    for kind, text in parser.flush_fallback():
+                        if text:
+                            emitted = True
+                            yield kind, text
+                    if parser.has_content():
+                        request._had_partial_output = True
+                    retryable = (
+                        exc.code == '710020702'
+                        and not emitted
+                        and not parser.has_content()
+                        and not request._had_partial_output
+                        and midstream_retries < 1
+                        and attempt < len(CHALLENGE_RETRY_DELAYS)
+                    )
+                    if not retryable:
+                        raise
+                    midstream_retries += 1
+                    if entry:
+                        # Continuation itself is suspect: invalidate this branch
+                        # and stop retrying native reuse for this model.
+                        drop_reserved_branch = True
+                        self._suspend_native_reuse(request.normalized_model)
+                        self.native_sessions.release(
+                            affinity_key, invalidate=True, conversation_id=reserved_branch,
+                        )
+                        reserved = False
+                        entry = None
+                        request._native_reused = False
+                    payload = copy.deepcopy(fresh_payload)
+                    continue
                 except Exception:
                     for kind, text in parser.flush_fallback():
                         if text:
@@ -755,7 +819,7 @@ class ChatService:
             if reserved:
                 self.native_sessions.release(
                     affinity_key,
-                    invalidate=not complete,
+                    invalidate=drop_reserved_branch or not complete,
                     conversation_id=reserved_branch,
                 )
 

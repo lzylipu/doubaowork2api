@@ -9,7 +9,7 @@ from .private_json import save_private_json
 
 
 class RoutingPolicy:
-    DEFAULTS = {'native_sessions':True, 'large_request_bytes':131072,
+    DEFAULTS = {'native_sessions':False, 'large_request_bytes':131072,
                 'large_request_budget':6, 'large_request_window':120}
 
     def __init__(self, data_dir=None):
