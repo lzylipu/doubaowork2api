@@ -162,65 +162,58 @@ def test_capture_script_bundle_imports_via_account_import(tmp_path):
         assert account.fingerprint == "verify_test"
 
 
-def test_web_profile_query_matches_official_browser_request():
+def test_web_normalized_account_uses_canonical_desktop_work_query():
+    """Old v1.3.x accounts stored web markers; chat must still use the work shape."""
     from doubao_work2api.accounts import Account
     from doubao_work2api.config import Settings
     from doubao_work2api.transport import DirectTransport
+    from urllib.parse import parse_qs, urlsplit
 
     transport = DirectTransport(Settings())
-    query = transport._query(Account(
+    query = parse_qs(urlsplit("?" + transport._query(Account(
         id="one", cookies={"sessionid": "x"}, device_id="2000000000000000002",
         web_id="2000000000000000002", app_id="497858", client_version="3.51.3",
         client_profile="web", fingerprint="verify_test",
         user_agent="Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36",
-    ))
-    assert "os=windows" in query
-    assert "web_platform=browser" in query
-    assert "doubao_device_platform=web" in query
-    for extra in ("chromium_version=", "channel=", "client_platform=", "runtime="):
-        assert extra not in query
+    ))).query)
+    assert query["aid"] == ["582478"] and query["real_aid"] == ["582478"]
+    assert query["web_platform"] == ["desktop"]
+    assert query["doubao_device_platform"] == ["desktop"]
+    assert query["client_platform"] == ["pc_client"]
+    assert query["channel"] == ["win"]
+    assert query["pc_version"] == ["2.38.7"]  # 3.x web version is rejected
+    assert query["device_id"][0] != "2000000000000000002"  # re-minted desktop id
+    assert "SamanthaDoubaoWork/2.38.7" in transport._headers(
+        Account(id="one", cookies={"sessionid": "x"}, device_id="d", web_id="w"), b"{}"
+    )["user-agent"]
 
 
-async def test_desktop_capture_import_is_aligned_to_web_identity(tmp_path, monkeypatch):
+async def test_desktop_capture_import_preserves_captured_identity(tmp_path, monkeypatch):
     from doubao_work2api.app import _complete_import_document
 
-    async def fake_context(cookies, user_agent):
-        return {"web_id": "2000000000000000003", "app_id": "497858",
-                "client_version": "3.51.3", "client_profile": "web"}
+    async def fake_context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("website launch context must not overwrite desktop identity")
 
-    class FakeResponse:
-        status_code = 200
+    async def fake_user(cookies, user_agent):
+        return {"user_id_str": "1234567890123456", "name": "测试账号"}
 
-        def json(self):
-            return {"data": {"user_id_str": "1234567890123456", "name": "测试账号"}}
-
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def get(self, *args, **kwargs):
-            return FakeResponse()
-
-    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity._fetch_passport_user", fake_user)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     document = await _complete_import_document({
         "account": {
             "id": "account-desktop", "device_id": "735997531006855",
             "web_id": "2000000000000000003", "client_profile": "desktop",
             "client_version": "2.41.16",
+            "user_agent": "Mozilla/5.0 Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubaoWork/2.41.16",
             "cookies": {"sessionid": "secret", "s_v_web_id": "verify_new"},
         }
     })
     target = document["account"]
-    assert target["device_id"] == "2000000000000000003"   # web device id
-    assert target["client_profile"] == "web"
-    assert target["app_id"] == "497858"
-    assert target["client_version"] == "3.51.3"
+    assert target["device_id"] == "735997531006855"
+    assert target["web_id"] == "2000000000000000003"
+    assert target["client_profile"] == "desktop"
+    assert target["app_id"] == "582478"
+    assert target["client_version"] == "2.41.16"
+    assert "SamanthaDoubaoWork/2.41.16" in target["user_agent"]
     assert target["fingerprint"] == "verify_new"
     assert target["identity_id"] == "1234567890123456:0"

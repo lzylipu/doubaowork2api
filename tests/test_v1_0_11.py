@@ -240,18 +240,23 @@ def test_710010702_is_classified_as_challenge():
     assert account.failure_type == "needs_verification"
 
 
-def test_transport_aid_defaults_by_profile(tmp_path):
+def test_transport_always_uses_canonical_work_query(tmp_path):
+    from urllib.parse import parse_qs, urlsplit
     settings = Settings(upstream_base="https://upstream.test")
     transport = DirectTransport(settings)
-    web = Account(id="w", cookies={}, device_id="d", web_id="wid", client_profile="web")
-    desktop = Account(id="d", cookies={}, device_id="d", web_id="wid", client_profile="desktop")
-    explicit = Account(id="e", cookies={}, device_id="d", web_id="wid",
-                       client_profile="web", app_id="497858")
-    assert "aid=497858" in transport._query(web) and "real_aid=497858" in transport._query(web)
-    assert "web_platform=browser" in transport._query(web)
-    assert "chromium_version" not in transport._query(web)
-    assert "aid=582478" in transport._query(desktop) and "real_aid=582478" in transport._query(desktop)
-    assert "aid=497858" in transport._query(explicit)
+    for account in (
+        Account(id="w", cookies={}, device_id="d", web_id="wid", client_profile="web"),
+        Account(id="d", cookies={}, device_id="d", web_id="wid", client_profile="desktop"),
+        Account(id="e", cookies={}, device_id="d", web_id="wid",
+                client_profile="web", app_id="497858", client_version="3.51.3"),
+    ):
+        query = parse_qs(urlsplit("?" + transport._query(account)).query)
+        assert query["aid"] == ["582478"] and query["real_aid"] == ["582478"]
+        assert query["web_platform"] == ["desktop"]
+        assert query["doubao_device_platform"] == ["desktop"]
+        assert query["client_platform"] == ["pc_client"]
+        assert query["chromium_version"] and query["channel"] == ["win"]
+        assert query["pc_version"] == ["2.38.7"]
 
 
 async def test_queue_timeout_raises_account_busy(tmp_path, monkeypatch):
@@ -280,33 +285,14 @@ async def test_queue_timeout_raises_account_busy(tmp_path, monkeypatch):
     await first
 
 
-async def test_captured_desktop_import_switches_to_web_identity_and_browser_ua(tmp_path, monkeypatch):
-    async def fake_context(cookies, user_agent):
-        assert "Samantha" not in user_agent
-        return {"web_id": "web-777", "app_id": "497858", "client_version": "3.51.3",
-                "client_profile": "web"}
+async def test_captured_desktop_import_preserves_desktop_identity(tmp_path, monkeypatch):
+    async def fake_user(cookies, user_agent):
+        return {"user_id_str": "123", "name": "桌面导出"}
 
-    class FakeResponse:
-        status_code = 200
+    async def fake_context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("web launch context must never overwrite a desktop capture")
 
-        def json(self):
-            return {"data": {"user_id_str": "123", "name": "桌面导出"}}
-
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            self.cookies = {}
-            self.headers = kwargs.get("headers", {})
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def get(self, *args, **kwargs):
-            return FakeResponse()
-
-    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity._fetch_passport_user", fake_user)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     document = {
         "id": "desk", "device_id": "desktop-device", "web_id": "desktop-web",
@@ -315,17 +301,19 @@ async def test_captured_desktop_import_switches_to_web_identity_and_browser_ua(t
         "cookies": {"sessionid": "captured", "s_v_web_id": "verify_captured"},
     }
     result = await _complete_import_document(document)
-    assert result["client_profile"] == "web"
-    assert result["app_id"] == "497858"
-    assert result["user_agent"] == WEB_USER_AGENT
-    assert result["device_id"] == "web-777"
-    assert result["web_id"] == "web-777"
+    assert result["client_profile"] == "desktop"
+    assert result["app_id"] == "582478"
+    assert "SamanthaDoubao/2.38.8" in result["user_agent"]
+    assert result["device_id"] == "desktop-device"
+    assert result["web_id"] == "desktop-web"
     assert result["fingerprint"] == "verify_captured"
+    assert result["identity_id"] == "123:0"
 
 
-def test_qr_login_stores_browser_user_agent():
+def test_qr_login_does_not_store_browser_user_agent_for_chat():
     import inspect
     from doubao_work2api import qr_login
     source = inspect.getsource(qr_login)
-    assert "'user_agent': WEB_USER_AGENT" in source
+    assert "'user_agent': WEB_USER_AGENT" not in source
+    assert "'client_profile': 'desktop'" in source
     assert "Samantha" not in WEB_USER_AGENT

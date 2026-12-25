@@ -51,7 +51,9 @@ async def test_browser_login_is_isolated_owner_scoped_verified_and_closed(tmp_pa
     assert result['status']=='confirmed' and closed==['Browser.close']
     assert not profile.exists() and not login.sessions
     account=pool.accounts[0]
-    assert account.client_profile=='web' and account.device_id=='123456789'
+    assert account.client_profile=='desktop' and account.app_id=='582478'
+    assert account.web_id=='123456789'
+    assert account.device_id.isdigit() and account.device_id != account.web_id
     assert account.cookies=={'sessionid':'synthetic-secret'}
     assert 'synthetic-secret' not in account.source_path.read_text()
 

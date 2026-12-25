@@ -137,7 +137,7 @@ def test_history_groups_treat_combined_and_split_assistant_turn_alike():
     assert history_groups(combined) == history_groups(split)
 
 
-def test_tool_requests_disable_doubao_native_agent_mode(tmp_path):
+def test_tool_and_plain_requests_use_work_surface_without_sandbox(tmp_path):
     from doubao_work2api.protocol import upstream_payload
 
     def build(tools):
@@ -146,11 +146,12 @@ def test_tool_requests_disable_doubao_native_agent_mode(tmp_path):
         return upstream_payload(request, model_key="person-deepseek-v4-1-flash-261017",
             workspace=tmp_path, device_name="LINUX", app_id="1044603", device_id="device-1")
 
-    with_tools = build(TOOLS)
-    assert with_tools["option"]["agent_mode"] == 0
-    assert with_tools["option"]["aggregate_params"]["agent_mode"] == "0"
-    assert with_tools["ext"]["agent_mode"] == "0"
-    plain = build(None)
-    assert plain["option"]["agent_mode"] == 0
-    assert plain["option"]["aggregate_params"]["agent_mode"] == "0"
-    assert plain["ext"]["agent_mode"] == "0"
+    for tools in (TOOLS, None):
+        payload = build(tools)
+        assert payload["option"]["agent_mode"] == 1
+        assert payload["option"]["aggregate_params"]["agent_mode"] == "1"
+        assert payload["ext"]["agent_mode"] == "1"
+        assert payload["option"]["conversation_mode"] == 2
+        assert "general_task_param" not in payload["option"]
+        assert "general_task_param" not in payload["ext"]
+        assert "agent_task_param" not in payload["option"]["conversation_init_ext"]

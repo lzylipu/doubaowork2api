@@ -77,12 +77,22 @@ def test_upstream_payload_uses_model_key_and_new_conversation(tmp_path) -> None:
     assert payload["option"]["aggregate_params"]["model_item_key"] == (
         "person-deepseek-v4-1-flash-261017"
     )
-    assert payload["option"]["general_task_param"]["client_option"]["os"] == (
-        "Linux"
-    )
-    assert "device-1" in payload["option"]["conversation_init_ext"][
-        "agent_task_param"
-    ]
+    # Canonical live-verified desktop work surface five-tuple.
+    assert payload["option"]["agent_mode"] == 1
+    assert payload["option"]["conversation_mode"] == 2
+    assert payload["option"]["conversation_init_ext"]["mode_id"] == "3"
+    assert payload["option"]["aggregate_params"]["mode_id"] == "3"
+    assert payload["option"]["need_deep_think"] == 10001
+    assert payload["ext"]["use_deep_think"] == "10001"
+    assert payload["option"]["support_lazy_fetch_stream"] is True
+    # Never ask Doubao's own sandbox to execute the task.
+    assert "general_task_param" not in payload["option"]
+    assert "general_task_param" not in payload["ext"]
+    assert "agent_task_param" not in payload["option"]["conversation_init_ext"]
+    assert payload["option"]["model_config"]["model_extra_params"] == {
+        "memory_profile": "300k_230", "total_window_size": "300000",
+    }
+    assert payload["client_meta"]["local_permissions"]
 
 
 def test_extract_stream_chunk_and_phase_markers() -> None:

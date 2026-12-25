@@ -17,6 +17,7 @@ import httpx
 from websockets.asyncio.client import connect
 
 from .qr_login import web_context
+from .transport import CHAT_AID, stable_device_id
 
 
 def find_browser():
@@ -112,9 +113,11 @@ class BrowserLogin:
                 context = web_context(response.text)
             device_id = await self._browser_device_id(session)
             identity_id = uid+':'+str(user.get('passport_enterprise_user_type') or '0')
+            web_id = str(context.get('web_id') or '') or stable_device_id(identity_id + ':web')
             account = await self.pool.upsert({'id':'doubao-'+hashlib.sha256(identity_id.encode()).hexdigest()[:24],
                 'identity_id':identity_id,'cookies':cookies,
-                'device_id':device_id or context['web_id'],**context,'user_agent':ua,
+                'device_id':device_id or stable_device_id(identity_id + ':device'),'web_id':web_id,
+                'client_profile':'desktop','app_id':CHAT_AID,'client_version':'','user_agent':'',
                 'fingerprint':cookies.get('s_v_web_id',''),'name':str(user.get('name') or '浏览器账号')[:128]})
         await self.cancel(identifier,owner)
         return {'status':'confirmed','account_id':account.id}

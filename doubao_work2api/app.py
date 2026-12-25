@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 import zipfile
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -33,7 +33,7 @@ from .models import ChatCompletionRequest, ChatMessage, ModelCard, ModelList
 from .security import SecurityStore
 from .service import ChatService
 from .protocol import validate_request
-from .transport import DirectTransport, WEB_USER_AGENT
+from .transport import DirectTransport
 from .benefits import BenefitsService
 from .live_catalog import LiveCatalog
 from .identity import complete_import_document, fetch_web_context
@@ -47,6 +47,12 @@ from .responses import ResponsesConversionError, responses_to_chat, chat_to_resp
 logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).parent / "web"
 SESSION_COOKIE = "doubao_admin_session"
+
+
+# Commit the HTTP response with a comment frame if upstream accepts the chat
+# but stays silent for this long (long reasoning before first token).  Fast
+# failures still finish before the grace period and keep a real HTTP error.
+PREFLIGHT_GRACE_SECONDS = 10.0
 
 
 class LoginRequest(BaseModel):
@@ -324,30 +330,57 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if payload.stream:
             source = service.stream(payload, **options)
             iterator = source.__aiter__()
-            try:
-                # Pull the first chunk before committing the HTTP response so
-                # failures that happen before any upstream output (no account,
-                # 710022004, 401, busy) return a real status code + Retry-After
-                # instead of 200 with an in-band error frame.
-                first_chunk = await anext(iterator)
-            except StopAsyncIteration:
-                await source.aclose()
-                await release()
-                raise GatewayError("Doubao stream ended without output.", code="empty_response")
-            except BaseException:
-                await source.aclose()
-                await release()
-                raise
+            pending = asyncio.create_task(anext(iterator))
+            done, _ = await asyncio.wait({pending}, timeout=PREFLIGHT_GRACE_SECONDS)
+            first_chunk = None
+            if done:
+                try:
+                    # Pull the first chunk before committing the HTTP response so
+                    # fast failures (no account, 710022004, 401, busy) return a
+                    # real status code instead of 200 + in-band error.
+                    first_chunk = pending.result()
+                except StopAsyncIteration:
+                    pending = None
+                    await source.aclose()
+                    await release()
+                    raise GatewayError("Doubao stream ended without output.", code="empty_response")
+                except BaseException:
+                    pending = None
+                    await source.aclose()
+                    await release()
+                    raise
+                pending = None
 
             async def chunks():
+                nonlocal pending
                 try:
-                    yield first_chunk
+                    if pending is not None:
+                        # Upstream may spend a long time reasoning before its
+                        # first visible token.  Commit the SSE response now with
+                        # a ping; keepalive() continues pinging until pending
+                        # resolves.  A later pre-content failure is delivered as
+                        # an explicit in-band error frame, never a silent empty 200.
+                        yield ": ping\n\n"
+                        try:
+                            first = await pending
+                        except StopAsyncIteration:
+                            return
+                        finally:
+                            pending = None
+                        yield first
+                    else:
+                        yield first_chunk
                     async for chunk in iterator:
                         yield chunk
                 except GatewayError as exc:
                     yield "data: " + json.dumps(exc.as_openai(), ensure_ascii=False) + "\n\n"
                     yield "data: [DONE]\n\n"
                 finally:
+                    if pending is not None:
+                        pending.cancel()
+                        with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                            await pending
+                        pending = None
                     await source.aclose()
                     await release()
             return StreamingResponse(
@@ -835,10 +868,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         document: dict[str, Any] = {
             "id": account_id,
             "cookie": payload.cookie,
-            # Let the common import path recognize an old desktop capture and
-            # convert it to a web identity instead of preserving mixed fields.
+            # Preserve captured desktop identity and app version across a
+            # cookie refresh.  complete_import_document re-validates the login
+            # and only repairs fields that came from the old web normalization.
             "client_profile": existing.client_profile,
         }
+        for key in ("client_version", "user_agent", "fingerprint", "identity_id", "name"):
+            value = str(getattr(existing, key) or "")
+            if value:
+                document[key] = value
         if payload.device_id:
             document["device_id"] = payload.device_id.strip()
         elif existing.device_id:
@@ -847,6 +885,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             document["device_id"] = existing.device_id
         if payload.web_id:
             document["web_id"] = payload.web_id.strip()
+        elif existing.web_id:
+            document["web_id"] = existing.web_id
         # Cookie replacement always validates the new login state. Supplying
         # device ids must not bypass validation; context completion also
         # refreshes app_id/pc_version/web_id and aligns the browser UA.
@@ -874,20 +914,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         spec = catalog.find(selected_model)
         if spec is None:
             raise ValueError('模型不在当前目录中。')
-        # Refresh web-session identity from the official page before probing:
-        # stale web_id / pc_version is a known trigger for 710022004.
-        existing_account = pool.find(account_id)
-        if existing_account is not None:
-            try:
-                context = await _fetch_web_context(
-                    existing_account.cookies, existing_account.user_agent or WEB_USER_AGENT
-                )
-                await pool.update_context(account_id, {
-                    **context,
-                    'fingerprint': existing_account.cookies.get('s_v_web_id') or '',
-                })
-            except Exception:
-                pass
+        # Do not refresh the website launch context here: its aid 497858 /
+        # pc_version 3.x identity used to overwrite the desktop work identity
+        # right before probing and made every panel test fail with 710020702.
         request = service.prepare(ChatCompletionRequest(
             model=selected_model,
             messages=[ChatMessage(role="user", content="只回复 OK")],

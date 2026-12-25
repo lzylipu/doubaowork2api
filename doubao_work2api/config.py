@@ -28,8 +28,8 @@ class Settings:
     account_max_concurrent: int = 0
     default_model: str = DEFAULT_MODEL_ID
     app_id: str = ""
-    pc_version: str = "2.36.11"
-    runtime_version: str = "3.45.3"
+    pc_version: str = "2.38.7"
+    runtime_version: str = "3.48.1"
     model_key: str = "person-deepseek-v4-1-flash-261017"
     admin_password: str = field(default="admin", repr=False)
 
@@ -67,10 +67,10 @@ class Settings:
             ).strip(),
             app_id=os.getenv("DOUBAO_WORK_APP_ID", "").strip(),
             pc_version=os.getenv(
-                "DOUBAO_WORK_PC_VERSION", "2.36.11"
+                "DOUBAO_WORK_PC_VERSION", "2.38.7"
             ).strip(),
             runtime_version=os.getenv(
-                "DOUBAO_WORK_RUNTIME_VERSION", "3.45.3"
+                "DOUBAO_WORK_RUNTIME_VERSION", "3.48.1"
             ).strip(),
             model_key=os.getenv(
                 "DOUBAO_WORK_MODEL_KEY",

@@ -173,7 +173,7 @@ async def test_accounts_keep_independent_cookie_jars_and_response_cookies(monkey
         await asyncio.sleep(0)  # Exercise simultaneous account streams as well.
         return httpx.Response(200, headers={
             "content-type": "text/event-stream",
-            "set-cookie": f"server_cookie={request.headers['x-request-id']}; Path=/",
+            "set-cookie": f"server_cookie={request.headers['x-flow-trace']}; Path=/",
         }, text='event: STREAM_CHUNK\ndata: {"code":0,"value":"ok"}\n\ndata: [DONE]\n\n')
 
     transport = DirectTransport(Settings(upstream_base="https://upstream.test"))
@@ -187,8 +187,8 @@ async def test_accounts_keep_independent_cookie_jars_and_response_cookies(monkey
         assert clients[0]._transport is not clients[1]._transport
         assert requests[0].headers["cookie"] == "sessionid=fake-one"
         assert requests[1].headers["cookie"] == "sessionid=fake-two"
-        one_cookie = requests[0].headers["x-request-id"]
-        two_cookie = requests[1].headers["x-request-id"]
+        one_cookie = requests[0].headers["x-flow-trace"]
+        two_cookie = requests[1].headers["x-flow-trace"]
         await consume(transport, one)
         await consume(transport, two)
         assert len(clients) == 2
@@ -329,7 +329,7 @@ async def test_configure_closes_every_client_and_uses_new_settings(monkeypatch) 
         await consume(transport, one)
         await consume(transport, two)
         configured = replace(settings, upstream_base="https://new.test", request_timeout_seconds=12,
-                             app_id="changed-app", pc_version="changed-version")
+                             app_id="changed-app", pc_version="2.99.0")
         await transport.configure(configured)
         assert all(client.is_closed for client in clients)
         assert not transport._clients
@@ -337,9 +337,9 @@ async def test_configure_closes_every_client_and_uses_new_settings(monkeypatch) 
         await consume(transport, one)
         assert requests[-1].url.host == "new.test"
         assert requests[-1].url.params["aid"] == "changed-app"
-        assert requests[-1].url.params["pc_version"] == "changed-version"
+        assert requests[-1].url.params["pc_version"] == "2.99.0"
         assert clients[-1].timeout.read == 12
-        assert requests[-1].headers["origin"] == "https://new.test"
+        assert requests[-1].headers["referer"] == "https://new.test/"
     finally:
         await transport.close()
     assert all(client.is_closed for client in clients)

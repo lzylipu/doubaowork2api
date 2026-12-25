@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urljoin
 import httpx
 
 from .errors import UpstreamError
-from .transport import WEB_USER_AGENT
+from .transport import CHAT_AID, WEB_USER_AGENT, stable_device_id
 
 PASSPORT = 'https://accounts.doubao.com/passport/web/'
 QR_PARAMS = {'aid': '582478', 'language': 'zh', 'next': 'https://www.doubao.com/',
@@ -76,9 +76,8 @@ def web_context(html: str) -> dict:
         app_id, version = str(data['aid']), data['pc_version']
         if not web_id.isdigit() or not app_id.isdigit() or not isinstance(version, str) or not version:
             raise ValueError()
-        # web_id is the official web session id; device_id is a separate value
-        # (browser localStorage / installed client). Callers keep an existing
-        # device_id and only fall back to web_id for brand-new accounts.
+        # Page launch metadata only.  QR/browser login takes web_id from here;
+        # chat account fields stay on the canonical desktop work identity.
         return {'web_id': web_id, 'app_id': app_id,
                 'client_version': version[:100], 'client_profile': 'web'}
     except (ValueError, KeyError, TypeError):
@@ -221,10 +220,14 @@ class QRLogin:
                 if not (cookies.get('sessionid') or cookies.get('sessionid_ss')):
                     raise UpstreamError('扫码已确认，但登录凭证尚未就绪，请重试。', code='qr_credentials_missing')
                 identity_id = uid + ':' + str(user.get('passport_enterprise_user_type') or '0')
-                account = await self.pool.upsert({'id': 'doubao-' + hashlib.sha256(identity_id.encode()).hexdigest()[:24],
+                account_id = 'doubao-' + hashlib.sha256(identity_id.encode()).hexdigest()[:24]
+                web_id = str(context.get('web_id') or '') or stable_device_id(identity_id + ':web')
+                account = await self.pool.upsert({'id': account_id,
                     'identity_id': identity_id, 'cookies': cookies,
-                    'device_id': context['web_id'], **context,
-                    'name': str(user.get('name') or '扫码账号')[:128], 'user_agent': WEB_USER_AGENT,
+                    'device_id': stable_device_id(identity_id + ':device'), 'web_id': web_id,
+                    'client_profile': 'desktop', 'app_id': CHAT_AID,
+                    'client_version': '', 'user_agent': '',
+                    'name': str(user.get('name') or '扫码账号')[:128],
                     'fingerprint': cookies.get('s_v_web_id', '')})
                 session.account_id = account.id
                 session.token = ''

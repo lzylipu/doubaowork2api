@@ -1,10 +1,10 @@
-"""Canonical account-identity completion shared by every import path.
+"""Canonical account-identity fields shared by import paths.
 
-All account entry points (manual cookie paste, JSON/capture file, cookie
-refresh, QR/browser login and same-machine offline scan) must end up with a
-web-session identity before the account can be used for chat.  Keeping the
-rules here prevents one import path from silently storing a desktop profile
-that later triggers ``710022004``.
+Chat always uses the desktop work-surface request shape.  The old idea of
+rewriting every account into the website's ``app_id=497858 / pc_version=3.x``
+identity was wrong: work models are not served on that surface and upstream
+answers 710020702.  We keep a captured desktop device id/version when present
+and mint stable desktop-compatible ids for cookie-only imports.
 """
 from __future__ import annotations
 
@@ -16,13 +16,14 @@ import httpx
 from .accounts import parse_account_document
 from .errors import UpstreamError
 from .qr_login import web_context
-from .transport import WEB_USER_AGENT
+from .transport import CHAT_AID, WEB_USER_AGENT, is_desktop_pc_version, stable_device_id
 
 ContextFetcher = Callable[[dict[str, str], str], Awaitable[dict[str, Any]]]
 
-# The passport account-info endpoint is called with the desktop passport client
-# id.  This is only login-state lookup; chat requests use the web profile
-# (app_id / aid = 497858) returned by the official chat page context.
+# Passport account-info lookup.  Chat uses the same desktop work identity
+# (aid 582478) with the canonical work-surface body in protocol.upstream_payload;
+# website launch context values (aid 497858 / pc_version 3.x) are never applied
+# to chat requests.
 PASSPORT_AID = "582478"
 
 
@@ -70,62 +71,74 @@ async def complete_import_document(
     *,
     context_fetcher: ContextFetcher = fetch_web_context,
 ) -> Any:
-    """Validate the cookie and fill a canonical web-session identity.
+    """Validate the cookie and attach canonical desktop work identity fields.
 
-    Even when device_id/web_id already exist, the official page is consulted so
-    app_id / pc_version / client_profile / fingerprint match the cookie that is
-    actually being used.  A captured desktop cookie without app_id used to be
-    sent as desktop profile with web aid and immediately returned 710022004.
+    ``context_fetcher`` is accepted for backwards compatibility but is not
+    consulted: the website launch context (aid 497858 / pc_version 3.x) must
+    never overwrite the desktop work identity used for chat.
     """
+    _ = context_fetcher
     if not isinstance(document, dict):
         return document
     account = parse_account_document(document)
     merged = dict(document)
     target = dict(merged["account"]) if isinstance(merged.get("account"), dict) else dict(merged)
-    fingerprint = account.cookies.get("s_v_web_id") or ""
+    fingerprint = account.cookies.get("s_v_web_id") or account.fingerprint or ""
     if fingerprint:
         target["fingerprint"] = fingerprint
-    captured_desktop = str(target.get("client_profile") or "").strip().lower() == "desktop"
-    user_agent = account.user_agent or WEB_USER_AGENT
-    if "Samantha" in user_agent or "Chrome/" not in user_agent:
-        # A web-session identity must not carry the desktop work-client UA
-        # (e.g. captured desktop package or an old desktop import).
-        user_agent = WEB_USER_AGENT
     try:
-        user = await _fetch_passport_user(account.cookies, user_agent)
+        user = await _fetch_passport_user(account.cookies, WEB_USER_AGENT)
         uid = str(user.get("user_id_str") or user.get("user_id") or "")
         if not uid.isdigit() or int(uid) <= 0:
             raise ValueError("豆包返回未登录：Cookie 不完整或已过期，请重新登录后复制。")
-        context = await context_fetcher(account.cookies, user_agent)
     except UpstreamError as exc:
         raise ValueError(str(exc)) from None
     except httpx.HTTPError:
-        # A completed import is a verified import. Callers that deliberately
-        # need an offline/unverified account must set complete_context=False
-        # instead of silently keeping a stale desktop identity here.
+        # Callers that deliberately need an offline/unverified account must
+        # set complete_context=False instead of silently keeping stale fields.
         raise ValueError("无法连接豆包服务，请稍后重试；如需离线导入请显式关闭上下文补全。") from None
     except ValueError:
-        # In particular, do not turn "upstream says not logged in" into a
-        # successful import merely because device_id/web_id were supplied.
         raise
-    target.update(
-        {
-            "cookies": account.cookies,
-            **context,
-            "user_agent": user_agent,
-            "fingerprint": fingerprint,
-        }
-    )
-    if not account.device_id or captured_desktop:
-        # Cookie-only import without a device id, or a captured desktop package
-        # (client device id from localStorage): use the official web id so the
-        # request looks like a browser session instead of a mismatched desktop.
-        target["device_id"] = context["web_id"]
-    if not str(target.get("identity_id") or "").strip() and uid:
+
+    identity_id = str(target.get("identity_id") or "").strip()
+    if not identity_id and uid:
         enterprise = str(user.get("passport_enterprise_user_type") or "0")
-        target["identity_id"] = f"{uid}:{enterprise}"
+        identity_id = f"{uid}:{enterprise}"
     if not str(target.get("name") or "").strip():
         target["name"] = str(user.get("name") or "导入账号")[:128]
+
+    raw_profile = str(account.client_profile or "desktop").strip().lower()
+    raw_version = str(account.client_version or "").strip()
+    raw_ua = str(account.user_agent or "").strip()
+    # Old v1.2/v1.3 imports overwrote captured desktop fields with website
+    # values (profile=web, app_id=497858, pc_version=3.x and a browser UA).
+    # Recognise that shape and rebuild a clean desktop identity instead of
+    # carrying the broken values forward.
+    was_web_normalized = (
+        raw_profile == "web"
+        or account.app_id == "497858"
+        or raw_version.startswith("3.")
+    )
+    captured_desktop = is_desktop_pc_version(raw_version) or "SamanthaDoubao" in raw_ua
+    seed = identity_id or account.id or account.web_id or "doubao-account"
+    device_id = str(account.device_id or "").strip()
+    if not device_id or (was_web_normalized and not captured_desktop):
+        device_id = stable_device_id(seed)
+    web_id = str(account.web_id or "").strip() or stable_device_id(seed + ":web")
+    client_version = raw_version if is_desktop_pc_version(raw_version) else ""
+    user_agent = raw_ua if "SamanthaDoubao" in raw_ua else ""
+
+    target.update({
+        "cookies": account.cookies,
+        "device_id": device_id,
+        "web_id": web_id,
+        "identity_id": identity_id,
+        "client_profile": "desktop",
+        "app_id": CHAT_AID,
+        "client_version": client_version,
+        "user_agent": user_agent,
+        "fingerprint": fingerprint,
+    })
     if isinstance(merged.get("account"), dict):
         merged["account"] = target
         return merged

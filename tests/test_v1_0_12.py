@@ -66,7 +66,7 @@ async def test_invalid_cookie_is_not_accepted_as_offline_fallback(monkeypatch):
     async def not_logged_in(cookies, user_agent):
         raise ValueError("官网返回未登录，请重新导出 Cookie。")
 
-    monkeypatch.setattr("doubao_work2api.app._fetch_web_context", not_logged_in)
+    monkeypatch.setattr("doubao_work2api.identity._fetch_passport_user", not_logged_in)
     with pytest.raises(ValueError, match="未登录"):
         await _complete_import_document({
             "id": "bad", "device_id": "desktop-id", "web_id": "desktop-web",
@@ -89,8 +89,8 @@ async def test_cookie_update_always_validates_and_preserves_manual_disable(tmp_p
         calls.append(copy.deepcopy(document))
         return {
             **document, "device_id": "new-d", "web_id": "new-d",
-            "client_profile": "web", "app_id": "497858",
-            "client_version": "3.51.3", "user_agent": WEB_USER_AGENT,
+            "client_profile": "desktop", "app_id": "582478",
+            "client_version": "", "user_agent": "",
         }
 
     monkeypatch.setattr("doubao_work2api.app._complete_import_document", verified)
@@ -104,7 +104,7 @@ async def test_cookie_update_always_validates_and_preserves_manual_disable(tmp_p
     assert len(calls) == 1  # device ids do not bypass login-state validation
     assert calls[0]["cookie"] == "sessionid=new"
     account = pool.find("one")
-    assert account.client_profile == "web" and account.app_id == "497858"
+    assert account.client_profile == "desktop" and account.app_id == "582478"
     assert account.device_id == account.web_id == "new-d"
 
 
@@ -265,18 +265,20 @@ def test_v1_validation_error_uses_openai_envelope(tmp_path):
     assert "input" not in str(body["details"])
 
 
-def test_incomplete_web_identity_uses_consistent_defaults(tmp_path):
+def test_web_normalized_account_query_uses_desktop_work_defaults(tmp_path):
     transport = DirectTransport(Settings(upstream_base="https://upstream.test"))
     account = Account(
         id="web", cookies={}, device_id="d", web_id="w", client_profile="web",
     )
     query = parse_qs(urlsplit("?" + transport._query(account)).query)
-    assert query["aid"] == ["497858"]
-    assert query["pc_version"] == ["3.51.3"]
-    assert "client_platform" not in query
+    assert query["aid"] == ["582478"]
+    assert query["pc_version"] == ["2.38.7"]
+    assert query["client_platform"] == ["pc_client"]
+    assert query["web_platform"] == ["desktop"]
+    assert query["device_id"][0] != "d"  # web-normalized id is re-minted
 
 
-async def test_incomplete_web_identity_uses_web_app_id_in_payload(tmp_path):
+async def test_web_normalized_account_payload_uses_work_fields(tmp_path):
     class Capture:
         def __init__(self):
             self.payload = None
@@ -290,8 +292,11 @@ async def test_incomplete_web_identity_uses_web_app_id_in_payload(tmp_path):
     pool.accounts[0].client_profile = "web"
     pool.accounts[0].app_id = ""
     await service.complete(ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}]))
-    # Web-session accounts use the browser-shaped payload: no work sandbox.
+    # Even an old web-normalized account gets the work surface, not web fields.
     assert "general_task_param" not in capture.payload["option"]
+    assert capture.payload["option"]["agent_mode"] == 1
+    assert capture.payload["option"]["conversation_mode"] == 2
+    assert capture.payload["option"]["need_deep_think"] == 10001
     assert capture.payload["option"]["conversation_init_ext"]["model_item_key"]
 
 

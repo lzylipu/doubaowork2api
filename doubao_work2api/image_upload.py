@@ -119,14 +119,12 @@ async def _upload_image_unlocked(
     The account session is used exclusively for Doubao API calls. ImageX and
     storage hosts receive only short-lived upload authorization, never cookies.
     """
-    from .transport import USER_AGENT, WEB_USER_AGENT, classify_body_error, classify_status
+    from .transport import classify_body_error, classify_status, desktop_user_agent
 
     client = await transport._client_for(account)
     base = transport.settings.upstream_base
     query = transport._query(account)
-    reported_ua = account.user_agent or (
-        WEB_USER_AGENT if (account.client_profile or "desktop") == "web" else USER_AGENT
-    )
+    reported_ua = desktop_user_agent(account)
     headers = {
         "User-Agent": reported_ua, "Origin": base, "Referer": base + "/chat/",
         "agw-js-conv": "str",

@@ -6,22 +6,24 @@
 
 | 方式 | 适用场景 | 需要手动复制 Cookie | 说明 |
 | --- | --- | --- | --- |
-| **官方扫码**（首选） | 服务端能访问豆包官网 | 否 | 面板「账号 → 扫码添加账号」，用豆包/飞书 App 扫码确认；服务端直接保存官方网页会话 |
+| **官方扫码**（首选） | 服务端能访问豆包官网 | 否 | 面板「账号 → 扫码添加账号」，用豆包/飞书 App 扫码确认；服务端校验登录态并生成稳定的桌面工作身份 |
 | **独立浏览器登录** | 网关所在机器有图形桌面（Windows/macOS/桌面 Linux） | 否 | 面板「浏览器登录」，在临时 Chrome/Edge 窗口登录后点「完成登录并导入」，不占用日常浏览器 |
-| **Windows 一键抓取包** | 网关跑在服务器、NAS、Docker，手边有登录过豆包电脑版的 Windows | 否 | 面板下载 `capture-windows.cmd`，在 Windows 上生成 JSON，再上传回面板；客户端开着也能抓 |
-| **手动粘贴网页 Cookie** | 能打开浏览器登录 `www.doubao.com`，但不想装脚本 | 是 | 从浏览器开发者工具复制完整 Cookie；设备上下文由导入流程向官网补全 |
-| **同机离线扫描** | 网关本身运行在登录过豆包电脑版的同一台 Windows 上 | 否 | 读取当前 Windows 用户的客户端数据；建议先完全退出客户端再扫描 |
+| **Windows 一键抓取包** | 网关跑在服务器、NAS、Docker，手边有登录过豆包电脑版的 Windows | 否 | 面板下载 `capture-windows.cmd`，在 Windows 上生成 JSON，再上传回面板；客户端开着也能抓，导入后保留真实桌面设备号、版本与 UA |
+| **手动粘贴网页 Cookie** | 能打开浏览器登录 `www.doubao.com`，但不想装脚本 | 是 | 从浏览器开发者工具复制完整 Cookie；导入流程只校验登录态，并为账号生成稳定的桌面设备标识 |
+| **同机离线扫描** | 网关本身运行在登录过豆包电脑版的同一台 Windows 上 | 否 | 读取当前 Windows 用户的客户端数据；建议先完全退出客户端再扫描，导入后同样保留真实桌面身份 |
 
-**结论：优先抓网页版会话（扫码 / 独立浏览器 / 手动网页 Cookie）。** 电脑版抓取包和离线扫描只是“取得登录态的便捷方式”，导入后网关会统一转换成网页会话身份再请求上游，不会带着电脑版 `app_id`、桌面 UA 和客户端设备号直接发请求。
+**结论：所有入口最终都按桌面工作端身份请求上游。** 豆包工作模型只存在于桌面工作模式，v1.3.x 把所有账号“转成网页身份”再请求是正确的反方向。
+Windows 抓取包/离线扫描能保留真实桌面 `device_id`、`web_id`、客户端版本与 `SamanthaDoubaoWork` UA；
+扫码、独立浏览器登录和手动 Cookie 走同一套登录校验，`device_id` 等字段按账号 ID 稳定派生，效果一致。
 
 ## 二、抓谁的、去哪里抓
 
-### 1. 网页版（推荐手动抓取的对象）
+### 1. 网页版 Cookie（手动导入用）
 
 1. 用日常浏览器打开 `https://www.doubao.com/chat/` 并登录。
 2. 按 `F12` 打开开发者工具 → **Network（网络）** → 刷新页面 → 点任意一个 `doubao.com` 请求 → **Request Headers → Cookie**，复制整行。
    也可以在 **Application（应用）→ Storage → Cookies → `https://www.doubao.com`** 里逐项复制；`sessionid` 是 HttpOnly，`document.cookie` 读不到它。
-3. 粘贴到面板「账号 → 导入账号 → Cookie」，名称等字段可留空，导入时自动从官网获取昵称与设备上下文。
+3. 粘贴到面板「账号 → 导入账号 → Cookie」，名称等字段可留空；导入时会校验登录态，缺失的桌面设备标识自动稳定补齐。
 4. 不要混入其他网站的 Cookie，也不要从两个不同浏览器/两台机器各拼一半。
 
 ### 2. 豆包电脑版（仅作为登录态来源）
@@ -42,42 +44,46 @@
 | `sessionid` / `sessionid_ss` / `sid_tt` | 登录会话标识，用来识别账号和调用上游 | **至少一个**；通常网页版有 `sessionid` |
 | `ttwid` | 设备/访问指纹，随请求发送 | 建议保留；完整复制的 Cookie 自然包含 |
 | `s_v_web_id` | 网页会话指纹，网关把它写入 `fingerprint` 并作为上游 `fp` 参数 | 建议保留；重新登录/刷新 Cookie 后它会变化，需一起更新 |
-| `passport_csrf_token` / `passport_csrf_token_default` | 护照接口 CSRF；存在时作为 `x-tt-passport-csrf-token` 请求头发送 | 建议保留 |
+| `passport_csrf_token` / `passport_csrf_token_default` | 护照/元数据接口在需要时使用；对话请求按真实客户端抓包不额外附带该头 | 建议保留 |
 | 其他 `doubao.com` Cookie | 原样随账号保存并发送 | 完整粘贴即可，不要手工删改 |
 
 配套身份字段（手工导入可留空，归一化时自动补齐）：
 
 | 字段 | 统一后的值 / 来源 |
 | --- | --- |
-| `client_profile` | 固定为 `web` |
-| `app_id` / 请求 `aid` | 官方网页上下文返回的网页 `aid`（当前为 `497858`） |
-| `client_version` / `pc_version` | 官方网页上下文返回的 `pc_version`（例如 `3.51.3`） |
-| `web_id` | 官方网页上下文返回的 `web_id` |
-| `device_id` | 首次导入且没有设备号、或来源是电脑版抓取包/离线扫描时，取官网 `web_id`；已经是网页身份的账号更新 Cookie 时保留原 `device_id`，避免无故轮换设备号 |
-| `fingerprint` | Cookie 里的 `s_v_web_id`；缺失时上游兜底用 `verify_<device_id>` |
-| `user_agent` | 普通 Chrome 浏览器 UA；电脑版 `SamanthaDoubaoWork` UA 会被替换 |
-| `identity_id` | 官网返回的 `用户 ID:企业类型`，用于身份记录与日志排查 |
-| `name` | 官网返回的昵称；没有时记为“导入账号” |
+| `client_profile` | `desktop`（旧版 `web` 文档运行时自动按桌面工作身份处理，无需重新导入） |
+| `app_id` / 请求 `aid` | `582478`（可用 `DOUBAO_WORK_APP_ID` 显式覆盖；`497858` 网页值会被忽略） |
+| `client_version` / `pc_version` | 抓取包里的 `2.x` 桌面版本优先；缺失或旧版 `3.x` 网页版本时使用 `DOUBAO_WORK_PC_VERSION`，默认 `2.38.7` |
+| `web_id` | 抓取到的真实值优先；没有时按账号身份生成稳定的 16 位数字 |
+| `device_id` | Windows 抓取包/离线扫描保留真实桌面设备号；扫码、浏览器登录、手动 Cookie 及旧版网页归一化账号按账号身份稳定生成 16 位数字，不随重启变化 |
+| `fingerprint` | 优先取 Cookie 里的 `s_v_web_id`，其次保留原 `fingerprint`；仍缺失时兜底 `verify_<device_id>` |
+| `user_agent` | 抓取到的 `SamanthaDoubao*` 桌面 UA 优先，缺失时使用 `SamanthaDoubaoWork/<版本>`；普通 Chrome UA 只用于登录页面，不进入对话请求 |
+| `identity_id` | passport 返回的 `用户 ID:企业类型`，用于身份记录与日志排查 |
+| `name` | passport 返回的昵称；没有时记为“导入账号” |
 
-> 说明：登录态校验接口 `passport/account/info/v2/` 使用护照客户端参数 `aid=582478`，它只负责确认“这个 Cookie 对应哪个用户”；真正对话请求使用的是官网网页上下文返回的 `aid/app_id=497858`、`pc_version` 与浏览器 UA。两者用途不同，不是混用。
+> 说明：登录态校验接口 `passport/account/info/v2/` 与真正的 `/chat/completion` 都使用 `aid=582478` 的桌面工作语义。
+> 请求体统一为 `agent_mode=1`、`conversation_mode=2`、`mode_id=3`、`need_deep_think=10001`、`use_deep_think=10001`，
+> 不携带 `general_task_param` / `agent_task_param` / 本地 workspace。官网 `www.doubao.com/chat/` 页面上下文里的
+> `aid=497858`、`pc_version=3.x` 和浏览器 UA 只是网页启动信息，不再写入对话账号。
 
 ## 四、导入时发生了什么
 
-面板和浏览器导入默认 `complete_context=true`，按以下顺序执行：
+面板、扫码、浏览器登录、抓取包与手动导入最终都生成同一套**桌面工作身份**：
 
 1. 解析 Cookie（支持 `Cookie` 字符串、对象、浏览器导出的 Cookie 数组）。
-2. 读出 `s_v_web_id` 作为指纹，网页来源统一使用浏览器 UA。
+2. 读出 `s_v_web_id` 作为指纹。
 3. 请求 `passport/account/info/v2/` 校验登录态；**未登录、Cookie 过期、网络失败都会直接报错**，不会“假成功”保存一个坏账号。
-4. 请求 `https://www.doubao.com/chat/`，从页面 `window._ROUTER_DATA` 提取 `web_id`、`aid`、`pc_version` 等网页上下文。
-5. 生成统一网页身份并加密写入 `accounts/`。
+4. 写入桌面工作身份：抓取包/离线扫描保留真实 `device_id`、`web_id`、`2.x` 版本和 `SamanthaDoubaoWork` UA；其他入口按账号身份稳定派生缺失的 `device_id`/`web_id`，补齐默认桌面版本。扫码/浏览器登录会读取官网页面用于辅助获取 `web_id`，但不会把网页 `aid/app_id/3.x/浏览器 UA` 写进对话账号。
+5. 加密写入 `accounts/`。面板「测试账号」只做登录态与上游探活，不再抓官网页面覆盖身份。
 
-离线扫描与手动导入、抓取包导入现在走同一套归一化；归一化失败不会把原始桌面身份写进账号池。只有 API 迁移/恢复场景显式传 `complete_context=false` 才跳过在线校验，面板不提供这个开关。
+手动/抓取包导入的 `complete_context=true` 只表示完成登录态校验与桌面身份补齐；只有 API 迁移/恢复场景显式传 `complete_context=false` 才跳过在线校验，面板不提供这个开关。
+旧版 v1.3.x 已保存的网页归一化账号无需重新导入：运行时会被识别并转换回统一桌面工作身份，重复导入也保持幂等。
 
 ## 五、导出与迁移
 
 - 面板「账号」勾选后批量导出，得到包含 Cookie 等**可读凭证**的 JSON；仅用于迁移或备份，请保存在安全位置，不要上传到公开网盘/聊天。
 - 导入该 JSON 后，账号文件会重新以 AES-256-GCM 加密保存；备份 `accounts/` 时必须同时保留 `accounts/.account-vault.key`，否则无法解密。
-- 日常刷新登录态应使用「更新 Cookie」：只需粘贴新 Cookie，网关会重新校验并刷新 `app_id`、`pc_version`、`web_id`、`fingerprint`，不要手工改 `device_id`。
+- 日常刷新登录态应使用「更新 Cookie」：只需粘贴新 Cookie，网关会重新校验并刷新 `fingerprint`，同时保留已有的 `device_id`、`web_id`、`client_version`、`user_agent` 等桌面字段，避免无故更换设备。
 
 ## 六、怎么稳定地使用
 
@@ -88,8 +94,8 @@
   - 不管填多少，上游请求仍然是串行的。
 - 同一会话（同一 API Key + 模型 + 会话标识）另有会话锁，避免两个并发请求同时创建豆包会话。
 - 推荐 **一个智能体 / 一个 API Key 对应一个账号**；需要多任务并行时增加账号，而不是提高单账号并发。DSH 一轮长任务（约 16 分钟）会一直占用该账号，期间其他会话最好走另一个账号。
-- 智能体调用请保持 `stream=true`，客户端总超时至少覆盖整轮任务时长；网关的读超时是“两次收到上游数据之间的空闲超时”，不是整轮总时长。
-- 工具调用/智能体轮次始终使用新会话并携带完整历史；默认不复用豆包原生会话，避免上游续接返回 `710020702`。若遇到该错误，网关会在没有可见输出时自动改用新会话重试一次，并且不冷却账号。
+- 智能体调用请保持 `stream=true`，客户端总超时至少覆盖整轮任务时长；网关读超时是“两次收到上游数据之间的空闲超时”（上游 `SSE_HEARTBEAT` 会续期，默认 180 秒），另有 1 小时单流硬上限。下游每 15 秒发送 `: ping`，10 秒内没有首个可见 token 也会先发送 `: ping` 保持连接，不会出现长时间空等。
+- 工具调用/智能体轮次始终使用新会话并携带完整历史；默认不复用豆包原生会话，避免上游续接返回 `710020702`。若遇到该错误，网关会在没有可见输出时自动改用新会话重试一次（面板探活同样适用），并且不冷却账号。
 - 常见错误：
   - `401` / `710012001`：登录失效，重新扫码或更新 Cookie；自动停用的账号重新导入后会恢复启用，手动停用的不会。
   - `710022004`：账号被要求官网安全验证。网关会在同账号短重试，仍失败则暂停该账号并自动冷却探测；重新导入 Cookie 不能解除，需先在官方客户端/官网完成验证。

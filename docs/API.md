@@ -20,11 +20,12 @@
 
 也可以使用 `"cookie": "sessionid=...; ttwid=...; s_v_web_id=..."`，或浏览器导出的 Cookie 数组。
 `sessionid` / `sessionid_ss` / `sid_tt` 至少需要一个；`ttwid`、`s_v_web_id`、`passport_csrf_token` 建议随完整 Cookie 一起提供。
-`device_id`、`web_id`、`app_id`、`pc_version`、`user_agent` 等身份上下文由导入流程向豆包官网校验并补全，不需要手工填写。
+`device_id`、`web_id`、`client_version`、`user_agent` 等桌面身份上下文由导入流程校验并补齐，不需要手工填写；抓取包/离线扫描会保留真实桌面值，其余入口稳定派生。
 
-导入的默认行为（`complete_context=true`）是：先校验登录态，未登录/过期/网络失败直接报错；再抓取官网网页上下文，统一转换为网页会话身份（`client_profile=web`、`app_id=497858`、浏览器 UA、`device_id=web_id`）。
+导入的默认行为（`complete_context=true`）是：先通过 passport 校验登录态，未登录/过期/网络失败直接报错；再统一写入桌面工作身份（`client_profile=desktop`、`aid/app_id=582478`、`SamanthaDoubaoWork` UA、默认 `pc_version=2.38.7`）。
 
-- 手动粘贴网页 Cookie、上传 Windows 抓取包 JSON、扫码、独立浏览器登录、同机离线扫描都会落到同一套网页身份。
+- 手动粘贴网页 Cookie、上传 Windows 抓取包 JSON、扫码、独立浏览器登录、同机离线扫描最终都使用同一套桌面工作身份；官网网页上下文（`497858`/`3.x`/浏览器 UA）不会写入对话账号。
+- 旧版本已保存的网页归一化账号无需重新导入，运行时自动按桌面工作身份处理。
 - 只有 API 迁移/恢复场景显式设置 `complete_context=false` 才跳过在线校验。
 - 导出的账号 JSON 包含可读凭证，仅用于迁移；导入后会重新加密保存。
 

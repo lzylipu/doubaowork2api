@@ -372,7 +372,7 @@
   <dialog id="importDialog" class="dialog dialog-wide" aria-labelledby="importTitle">
     <form id="importForm" method="dialog">
       <div class="dialog-heading"><div><span class="eyebrow">ACCOUNT INGEST</span><h2 id="importTitle">导入账号</h2></div><button type="button" class="icon-button" data-action="close-import" aria-label="关闭">×</button></div>
-      <p class="muted">推荐顺序：<b>扫码添加</b>（最省事）→ <b>Windows 一键抓取脚本</b>（网关在服务器时）→ <b>手动粘贴网页 Cookie</b>。所有方式导入后都会校验登录态并统一转成网页会话身份。</p>
+      <p class="muted">推荐顺序：<b>扫码添加</b>（最省事）→ <b>Windows 一键抓取脚本</b>（网关在服务器时）→ <b>手动粘贴网页 Cookie</b>。所有方式都会校验登录态并统一使用桌面工作身份；抓取脚本会保留真实客户端设备号与版本。</p>
       <div class="button-row">
         <button type="button" class="button primary" data-action="qr-login">扫码添加账号</button>
         <label class="button secondary">从抓取文件导入 JSON<input type="file" id="importFile" accept=".json,application/json" multiple hidden></label>

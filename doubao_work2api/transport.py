@@ -25,15 +25,18 @@ from .errors import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/2.36.11"
-)
+# Canonical work-chat identity.  The desktop work models live on the work
+# surface (agent_mode=1 / conversation_mode=2); the web page's aid 497858 and
+# pc_version 3.x are a different surface and make upstream reject the work
+# model keys with 710020702.  All chat requests therefore use the desktop work
+# client query shape regardless of how the cookie was imported.
+CHAT_AID = "582478"
+DEFAULT_PC_VERSION = "2.38.7"
+DEFAULT_RUNTIME_VERSION = "3.48.1"
+DEFAULT_CHROMIUM_VERSION = "147.0.7727.149"
+DESKTOP_PRODUCT = "SamanthaDoubaoWork"
 
-# A plain browser UA for accounts whose identity is a web session (QR login,
-# browser login, cookie paste). Sending the desktop work-client UA with a web
-# `aid`/`pc_version` mixes two identities.
+# Plain browser UA is only used for login/passport pages, never for chat.
 WEB_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -41,9 +44,83 @@ WEB_USER_AGENT = (
 )
 
 
+def stable_device_id(seed: str) -> str:
+    """Deterministic 16-digit device id for cookie-only accounts.
+
+    Old builds overwrote captured desktop device ids with the web session's
+    web_id.  Deriving from the account id repairs those accounts once, without
+    rotating identity on every restart.
+    """
+    value = int(hashlib.sha256(str(seed).encode("utf-8")).hexdigest(), 16)
+    return "7" + str(value % 10**15).zfill(15)
+
+
+def is_desktop_pc_version(value: str) -> bool:
+    # Real desktop clients are 2.x today; 3.x values came from the web page
+    # launch context written by the broken v1.3.x normalization.
+    return bool(re.fullmatch(r"2\.\d+(?:\.\d+)*", str(value or "").strip()))
+
+
+def effective_device_id(account: Account) -> str:
+    profile = (account.client_profile or "desktop").lower()
+    stored = str(account.device_id or "").strip()
+    web_normalized = profile == "web" and (
+        str(account.app_id or "") in {"", "497858"}
+        or str(account.client_version or "").startswith("3.")
+    )
+    if stored and not web_normalized:
+        return stored
+    return stable_device_id(account.id or account.identity_id or account.web_id)
+
+
 def _chromium_version(user_agent: str) -> str:
     match = re.search(r"Chrome/([0-9.]+)", user_agent or "")
-    return match.group(1) if match else "147.0.0.0"
+    return match.group(1) if match else DEFAULT_CHROMIUM_VERSION
+
+
+def effective_pc_version(account: Account, fallback: str = DEFAULT_PC_VERSION) -> str:
+    """Select a desktop pc_version, ignoring versions written by web context."""
+    stored_ua = str(account.user_agent or "").strip()
+    match = re.search(r"SamanthaDoubao[A-Za-z]*/([0-9.]+)", stored_ua)
+    if match and is_desktop_pc_version(match.group(1)):
+        return match.group(1)
+    profile = (account.client_profile or "desktop").lower()
+    stored = str(account.client_version or "").strip()
+    if profile != "web" and str(account.app_id or "") != "497858" and is_desktop_pc_version(stored):
+        return stored
+    return fallback if is_desktop_pc_version(fallback) else DEFAULT_PC_VERSION
+
+
+def desktop_user_agent(account: Account) -> str:
+    """Return a desktop-client UA consistent with the account's version."""
+    stored = str(account.user_agent or "").strip()
+    if "SamanthaDoubao" in stored:
+        return stored
+    version = effective_pc_version(account)
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{DEFAULT_CHROMIUM_VERSION} Safari/537.36 {DESKTOP_PRODUCT}/{version}"
+    )
+
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    f"Chrome/{DEFAULT_CHROMIUM_VERSION} Safari/537.36 "
+    f"{DESKTOP_PRODUCT}/{DEFAULT_PC_VERSION}"
+)
+
+
+def _web_tab_id(account: Account) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"doubaowork-web-tab:{account.id}"))
+
+
+def _flow_trace(span: int = 1) -> str:
+    # Captured desktop client: 04-<16 hex><16 hex>-<16 hex span>-01.
+    left = uuid.uuid4().int & ((1 << 53) - 1)
+    right = uuid.uuid4().int & ((1 << 53) - 1)
+    return f"04-{left:016x}{right:016x}-{span:016x}-01"
 
 
 def classify_status(status: int, body: str) -> None:
@@ -125,7 +202,7 @@ class DirectTransport:
             timeout=httpx.Timeout(
                 self.settings.request_timeout_seconds, connect=20
             ),
-            follow_redirects=True,
+            follow_redirects=False,
             cookies=account.cookies,
         )
 
@@ -175,62 +252,73 @@ class DirectTransport:
         self._clients.clear()
 
     def _query(self, account: Account) -> str:
-        device_id = account.device_id
-        profile = account.client_profile or 'desktop'
-        # Surface-specific aid defaults: the official web page reports 497858,
-        # the desktop work client 582478. 1044603 is neither and was only ever
-        # a fallback for accounts imported without a page context.
-        default_aid = "497858" if profile == 'web' else "582478"
-        aid = account.app_id or (default_aid if profile == 'web' else (self.settings.app_id or default_aid))
-        default_version = "3.51.3" if profile == 'web' else self.settings.pc_version
-        client_version = account.client_version or default_version
-        reported_ua = account.user_agent or (WEB_USER_AGENT if profile == 'web' else USER_AGENT)
+        """Build the exact query shape captured from the desktop work client."""
+        device_id = effective_device_id(account)
+        web_id = str(account.web_id or "").strip() or device_id
+        version = effective_pc_version(account, self.settings.pc_version)
+        effective_ua = desktop_user_agent(account)
+        configured_aid = str(self.settings.app_id or "").strip()
+        aid = configured_aid if configured_aid and configured_aid != "497858" else CHAT_AID
         params = {
             "aid": aid,
             "real_aid": aid,
-            "device_id": device_id,
-            "tea_uuid": device_id,
-            "web_id": account.web_id,
             "device_platform": "web",
             "doubao_device_platform": "desktop",
             "language": "zh",
             "os": "windows",
+            "pkg_type": "release_version",
             "region": "CN",
             "sys_region": "CN",
-            "pkg_type": "release_version",
+            "device_id": device_id,
+            "web_id": web_id,
+            "tea_uuid": device_id,
+            "pc_version": version,
+            "doubao_pc_version": version,
             "version_code": "20800",
-            "pc_version": client_version,
-            "doubao_pc_version": client_version,
             "runtime": "web",
-            "runtime_version": self.settings.runtime_version,
+            "runtime_version": self.settings.runtime_version or DEFAULT_RUNTIME_VERSION,
             "samantha_web": "1",
             "web_platform": "desktop",
             "use-olympus-account": "1",
             "client_platform": "pc_client",
-            # Keep the reported Chromium version consistent with the browser
-            # User-Agent; a UA/version mismatch is an identity risk signal.
-            "chromium_version": _chromium_version(reported_ua),
+            "chromium_version": _chromium_version(effective_ua),
             "channel": "win",
-            # The fingerprint belongs to the current browser session. Importing
-            # or refreshing cookies can rotate s_v_web_id; sending the previous
-            # session's fingerprint makes upstream answer 710022004 even when
-            # the same account chats normally on the website.
-            "fp": account.cookies.get('s_v_web_id') or account.fingerprint or f"verify_{device_id}",
-            "web_tab_id": str(uuid.uuid4()),
+            "fp": account.cookies.get("s_v_web_id") or account.fingerprint or f"verify_{device_id}",
+            "web_tab_id": _web_tab_id(account),
             "tz_name": "Asia/Shanghai",
         }
-        if profile == 'web':
-            params.update(
-                web_platform='browser', doubao_device_platform='web',
-                device_platform='web',
-            )
-            # The official website only sends these params; extra desktop-only
-            # markers (chromium_version/channel/client_platform/runtime) are a
-            # bot signal and can trigger 710022004.
-            for key in ('client_platform', 'runtime', 'runtime_version',
-                        'chromium_version', 'channel'):
-                params.pop(key, None)
         return urlencode(sorted(params.items()))
+
+    def _headers(self, account: Account, payload_bytes: bytes) -> dict[str, str]:
+        """Headers from a real desktop /chat/completion capture.
+
+        Extra SDK/debug headers (x-request-id, x-ttnet-*, Origin) are absent
+        from the signed/real client shape and are a known bot signal.
+        """
+        ua = desktop_user_agent(account)
+        major = _chromium_version(ua).split(".")[0]
+        headers = {
+            "content-length": str(len(payload_bytes)),
+            "x-flow-trace": _flow_trace(),
+            "sec-ch-ua-platform": '"Windows"',
+            "sec-ch-ua": f'"Chromium";v="{major}", "Not.A/Brand";v="8"',
+            "sec-ch-ua-mobile": "?0",
+            "agw-js-conv": "str, str",
+            "last-event-id": "undefined",
+            "user-agent": ua,
+            "content-type": "application/json",
+            "accept": "*/*",
+            "sec-fetch-site": "cross-site",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-dest": "empty",
+            "referer": f"{self.settings.upstream_base}/",
+            "accept-encoding": "gzip, deflate, br, zstd",
+            "accept-language": "zh-CN,zh;q=0.9",
+            "priority": "u=1, i",
+        }
+        # Cookie header is supplied by the per-account httpx cookie jar so
+        # Set-Cookie rotations from upstream are persisted and sent next turn.
+        return headers
 
     async def stream(
         self, account: Account, payload: dict[str, Any]
@@ -270,29 +358,8 @@ class DirectTransport:
         self, account: Account, payload: dict[str, Any]
     ) -> AsyncIterator[dict[str, Any]]:
         client = await self._client_for(account)
-        csrf = (
-            account.cookies.get("passport_csrf_token")
-            or account.cookies.get("passport_csrf_token_default")
-            or ""
-        )
-        reported_ua = account.user_agent or (
-            WEB_USER_AGENT if (account.client_profile or 'desktop') == 'web' else USER_AGENT
-        )
-        headers = {
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-            "Origin": self.settings.upstream_base,
-            "Referer": f"{self.settings.upstream_base}/chat/",
-            "User-Agent": reported_ua,
-            "agw-js-conv": "str",
-            "x-lgw-req-sdk-type": "3",
-            "x-net-sdk-domain-dispatch": "1",
-            "x-request-id": str(uuid.uuid4()),
-            "x-ttnet-bypass-decompression": "1",
-            "x-flow-trace": "04-" + uuid.uuid4().hex,
-        }
-        if csrf:
-            headers["x-tt-passport-csrf-token"] = csrf
+        payload_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = self._headers(account, payload_bytes)
         url = (
             f"{self.settings.upstream_base}/chat/completion?"
             + self._query(account)
@@ -301,7 +368,7 @@ class DirectTransport:
             "POST",
             url,
             headers=headers,
-            json=payload,
+            content=payload_bytes,
         ) as response:
             if response.status_code != 200:
                 body = (await response.aread()).decode("utf-8", "replace")
@@ -325,11 +392,15 @@ class DirectTransport:
             received_event = False
             loop = asyncio.get_running_loop()
             idle = max(1.0, float(self.settings.request_timeout_seconds))
+            # request_timeout_seconds is a network idle timeout, not a cap on
+            # model thinking time: SSE_HEARTBEAT proves the stream is alive.
+            # A separate hard ceiling still bounds a truly stuck generation.
             activity_deadline = loop.time() + idle
+            total_deadline = loop.time() + max(idle, 3600.0)
             while True:
                 try:
                     now = loop.time()
-                    wait = activity_deadline - now
+                    wait = min(activity_deadline - now, total_deadline - now)
                     if answer_ended_at is not None:
                         wait = min(wait, 1.0 - (now - answer_ended_at))
                     if wait <= 0:
@@ -362,8 +433,9 @@ class DirectTransport:
                 raw = '\n'.join(data).strip()
                 data = []
                 frame_event, event_name = event_name, ''
-                if frame_event and frame_event != 'SSE_HEARTBEAT':
-                    activity_deadline = loop.time() + idle
+                # Every parsed SSE frame, including a bare heartbeat, proves
+                # the connection and upstream worker are still alive.
+                activity_deadline = loop.time() + idle
                 if raw == "[DONE]":
                     return
                 if not raw or raw == "{}":

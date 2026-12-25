@@ -16,7 +16,7 @@ from doubao_work2api.transport import DirectTransport, _chromium_version
 
 def test_chromium_version_follows_user_agent():
     assert _chromium_version("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36") == "159.0.0.0"
-    assert _chromium_version("") == "147.0.0.0"
+    assert _chromium_version("") == "147.0.7727.149"
 
 
 async def test_streams_are_serialized_with_gap(monkeypatch):
@@ -77,31 +77,14 @@ async def test_mark_challenge_sets_cooldown(tmp_path):
     assert account.failure_type == "needs_verification"
 
 
-def test_cookie_update_keeps_device_id_and_refreshes_web_context(tmp_path, monkeypatch):
-    async def fake_context(cookies, user_agent):
-        return {"web_id": "999", "app_id": "497858", "client_version": "3.52.0",
-                "client_profile": "web"}
+def test_cookie_update_keeps_desktop_identity_and_updates_fingerprint(tmp_path, monkeypatch):
+    async def fake_user(cookies, user_agent):
+        return {"user_id_str": "123", "name": "测试账号"}
 
-    class FakeResponse:
-        status_code = 200
+    async def fake_context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("website launch context must not overwrite desktop identity")
 
-        def json(self):
-            return {"data": {"user_id_str": "123", "name": "测试账号"}}
-
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            self.cookies = {}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def get(self, *args, **kwargs):
-            return FakeResponse()
-
-    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity._fetch_passport_user", fake_user)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
     app = create_app(Settings(api_key="k", admin_password="p",
                               accounts_dir=tmp_path / "accounts", data_dir=tmp_path / "data"))
@@ -116,46 +99,33 @@ def test_cookie_update_keeps_device_id_and_refreshes_web_context(tmp_path, monke
                                json={"cookie": "sessionid=second; s_v_web_id=verify_new"})
         assert response.status_code == 200
         account = app.state.pool.find("one")
-        assert account.device_id == "device-real"  # never rotated
-        assert account.web_id == "999"  # refreshed from the official page
-        assert account.client_version == "3.52.0"
+        assert account.device_id == "device-real"  # captured identity never rotated
+        assert account.web_id == "old-web"
+        assert account.client_profile == "desktop"
+        assert account.app_id == "582478"
+        assert account.client_version == ""  # next request uses the desktop default
         assert account.fingerprint == "verify_new"
 
 
 async def test_cookie_only_import_keeps_existing_device_id(tmp_path, monkeypatch):
     from doubao_work2api.app import _complete_import_document
 
-    async def fake_context(cookies, user_agent):
-        return {"web_id": "555", "app_id": "497858", "client_version": "3.51.3",
-                "client_profile": "web"}
+    async def fake_user(cookies, user_agent):
+        return {"user_id_str": "123", "name": "测试账号"}
 
-    class FakeResponse:
-        status_code = 200
+    async def fake_context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("website launch context must not overwrite desktop identity")
 
-        def json(self):
-            return {"data": {"user_id_str": "123", "name": "测试账号"}}
-
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            self.cookies = {}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def get(self, *args, **kwargs):
-            return FakeResponse()
-
-    monkeypatch.setattr("doubao_work2api.identity.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("doubao_work2api.identity._fetch_passport_user", fake_user)
     monkeypatch.setattr("doubao_work2api.app._fetch_web_context", fake_context)
-    # Existing device id supplied -> preserved; web id comes from the page.
+    # Existing device id supplied -> preserved; cookie-only web id is minted.
     document = await _complete_import_document({
         "id": "one", "device_id": "device-real",
         "cookie": "sessionid=abc; s_v_web_id=verify_new",
     })
     target = document["account"] if "account" in document else document
     assert target["device_id"] == "device-real"
-    assert target["web_id"] == "555"
+    assert len(target["web_id"]) == 16 and target["web_id"].isdigit()
     assert target["fingerprint"] == "verify_new"
+    assert target["client_profile"] == "desktop" and target["app_id"] == "582478"
+    assert target["client_version"] == "" and target["user_agent"] == ""

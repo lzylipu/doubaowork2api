@@ -1,5 +1,23 @@
 # 版本说明
 
+## v1.4.0 · 2026-12-25
+
+这一版是对照多个公开转 API 项目与真实客户端抓包做的**上游协议与连接层重构**，目标是解决 v1.3.x 面板「测试账号」与智能体请求持续报 `710020702`、长任务断流、首字长时间空白的问题。完整调研对照见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
+
+- **修正账号身份与请求形状互相矛盾**：v1.3.x 把账号强制归一化为网页身份（`client_profile=web`、`app_id=497858`、`pc_version=3.x`、浏览器 UA、`device_id=web_id`），请求体却仍使用工作端模型键并切换为网页聊天形态，导致上游工作面拒绝。v1.4.0 起所有账号统一使用桌面工作端请求：
+  - 请求体固定 `agent_mode=1`、`conversation_mode=2`、`mode_id="3"`、`need_deep_think=10001`、`use_deep_think="10001"`、`support_lazy_fetch_stream=true`、`is_old_user=true`；三处 `model_item_key` 与 `reasoning_effort`（init/aggregate 字符串、model_config 官方整数）保持一致。
+  - 删除请求体中的 `general_task_param`、`agent_task_param`、`task_input_json` 与服务器本地 Linux workspace，网关不再把豆包云端沙箱指向不存在的目录；工具调用继续由网关文本桥接执行。
+  - 补齐真实客户端 `option`/`ext`/`client_meta`/`queue_client_state`/`local_permissions` 字段，保留新会话与续接会话、图片块插入。
+- **查询参数与请求头按真实抓包重建**：`aid/real_aid=582478`、`channel=win`、`client_platform=pc_client`、`device_platform=web`、`doubao_device_platform=desktop`、`web_platform=desktop`、`pc_version=2.38.7`（默认，可环境变量配置）、`runtime_version=3.48.1`、`chromium_version=147.0.7727.149`、`version_code=20800`、`samantha_web=1`、`use-olympus-account=1`，查询参数按字母序编码；`web_tab_id` 按账号稳定，`x-flow-trace` 按真实 `04-<32hex>-<16hex>-01` 形态生成。请求头收敛为真实客户端的 18 项，移除 `Origin`、`x-request-id`、`x-lgw-req-sdk-type`、`x-net-sdk-domain-dispatch`、`x-ttnet-bypass-decompression`、`x-tt-passport-csrf-token` 等额外头；对话 UA 优先保留抓取到的 `SamanthaDoubao*` 桌面 UA，缺失时使用 `SamanthaDoubaoWork/<版本>`。
+- **账号导入不再破坏桌面身份**：`identity.complete_import_document` 只调用 passport 校验登录态，不再抓官网 `/chat/` 页面并用网页上下文覆盖账号。Windows 抓取包/离线扫描保留真实 `device_id`、`web_id`、`2.x` 客户端版本与 Samantha UA；扫码/浏览器登录/手动 Cookie 及旧版 `profile=web / 497858 / 3.x` 账号使用按账号身份确定性生成的 16 位桌面设备号（重复导入幂等、跨重启稳定），网页启动上下文不再进入对话账号。
+- **面板「测试账号」不再覆盖身份，并允许一次 fresh 重试**：移除测试前 `_fetch_web_context` + `pool.update_context` 覆盖；`710020702` 在无可见输出时允许换新会话重试一次（包括探活），持续失败最多 2 次且不冷却账号；`710022004` 仍进入官方验证冷却。
+- **长连接保活补齐**：
+  - 上游 `SSE_HEARTBEAT` 现在会重置网络空闲超时（`DOUBAO_WORK_TIMEOUT` 默认 180 秒仅指两次数据之间的空闲，不是模型思考总时长），并设置 1 小时单流硬上限。
+  - 下游流式预检增加 10 秒宽限：10 秒内拿到首块仍按原逻辑快速返回 HTTP 错误或开始 SSE；长思考超过 10 秒先提交 HTTP 200 并发送 `: ping`，随后每 15 秒继续 `: ping`，后续首字前错误以显式 SSE error 帧返回，不再出现 200 空响应或长时间无首包。
+  - `SSE_REPLY_END` 的 `end_type=1/2/3` 均视为完成；保留 v1.3.1 的多通道正文回溯/去重和工具轮代码块渐进流式。
+- **文档与界面同步**：新增 `docs/PROTOCOL.md` 记录公开项目调研、取舍与验证边界；更新 README、账号/API/抓取/部署文档、账号导入页提示与模块注释，删除“统一转成网页会话身份”的旧描述。
+- 新增 `tests/test_v1_4_0.py` 9 条回归测试，并更新旧协议/身份相关断言以匹配桌面工作端契约；全量测试通过。
+
 ## v1.3.1 · 2026-12-25
 
 这一版是 v1.3.0 之后的**全盘第三视角代码审计**修复，重点不是加功能，而是把几处会让智能体仍表现“时好时坏”的

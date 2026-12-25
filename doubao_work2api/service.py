@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import socket
 import time
 import uuid
 import weakref
@@ -678,18 +677,14 @@ class ChatService:
             await upload_image(self.transport, account, image, filename=f"image-{index}.{image.filename.rsplit('.', 1)[-1]}")
             for index, image in enumerate(images or [], 1)
         ]
-        workspace = self._workspace(account)
-        web_profile = (account.client_profile or 'desktop') == 'web'
+        # One canonical desktop work-surface payload for every account.  The
+        # old web/desktop branching caused work-model requests to be sent in a
+        # web-only shape (710020702) whenever normalization had rewritten the
+        # account profile.
         payload = upstream_payload(
             request,
             model_key=request_model(request).upstream_key,
-            workspace=workspace,
-            device_name=account.device_name or socket.gethostname().upper(),
-            app_id=account.app_id or ("497858" if web_profile else self.app_id),
-            device_id=account.device_id,
             images=uploaded,
-            web_mode=web_profile,
-            fingerprint=account.cookies.get('s_v_web_id') or account.fingerprint or '',
         )
         if self.catalog is not None and account.id in self.catalog.bot_ids:
             payload['client_meta']['bot_id'] = self.catalog.bot_ids[account.id]
@@ -770,7 +765,7 @@ class ChatService:
                             if isinstance(ack,dict):
                                 conversation_id = ack.get('conversation_id') or conversation_id
                                 section_id = ack.get('section_id') or section_id
-                            if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {1, 3, '1', '3'}:
+                            if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {1, 2, 3, '1', '2', '3'}:
                                 complete = True
                             for kind, text in parser.feed(event):
                                 if text:
@@ -849,7 +844,6 @@ class ChatService:
                         request._had_partial_output = True
                     retryable = (
                         exc.code == '710020702'
-                        and not request._probe_mode
                         and not emitted
                         and not parser.has_content()
                         and not request._had_partial_output

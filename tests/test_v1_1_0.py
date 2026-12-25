@@ -19,21 +19,13 @@ from doubao_work2api.transport import WEB_USER_AGENT
 ROOT = Path(__file__).resolve().parent.parent
 
 
-async def test_complete_import_document_builds_canonical_web_identity(monkeypatch):
+async def test_complete_import_document_builds_canonical_work_identity(monkeypatch):
     async def user(cookies, user_agent):
         assert cookies["sessionid"] == "session-1"
         return {"user_id_str": "10086", "name": "测试账号", "passport_enterprise_user_type": "2"}
 
-    calls = []
-
-    async def context(cookies, user_agent):
-        calls.append(user_agent)
-        return {
-            "web_id": "web-888",
-            "app_id": "497858",
-            "client_version": "3.51.3",
-            "client_profile": "web",
-        }
+    async def context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("web launch context is not part of desktop work identity")
 
     monkeypatch.setattr(identity, "_fetch_passport_user", user)
     result = await identity.complete_import_document(
@@ -41,25 +33,24 @@ async def test_complete_import_document_builds_canonical_web_identity(monkeypatc
         context_fetcher=context,
     )
     assert result["cookies"] == {"sessionid": "session-1", "s_v_web_id": "verify_fp"}
-    assert result["client_profile"] == "web"
-    assert result["app_id"] == "497858"
-    assert result["client_version"] == "3.51.3"
-    assert result["web_id"] == "web-888"
-    assert result["device_id"] == "web-888"
+    assert result["client_profile"] == "desktop"
+    assert result["app_id"] == "582478"
+    assert result["client_version"] == ""
+    assert len(result["web_id"]) == 16 and result["web_id"].isdigit()
+    assert len(result["device_id"]) == 16 and result["device_id"].isdigit()
+    assert result["device_id"] != result["web_id"]
     assert result["fingerprint"] == "verify_fp"
-    assert result["user_agent"] == WEB_USER_AGENT
+    assert result["user_agent"] == ""
     assert result["identity_id"] == "10086:2"
     assert result["name"] == "测试账号"
-    assert calls == [WEB_USER_AGENT]
 
 
-async def test_complete_import_document_converts_captured_desktop_identity(monkeypatch):
+async def test_complete_import_document_preserves_captured_desktop_identity(monkeypatch):
     async def user(cookies, user_agent):
         return {"user_id_str": "42"}
 
-    async def context(cookies, user_agent):
-        assert "Samantha" not in user_agent
-        return {"web_id": "web-999", "app_id": "497858", "client_version": "3.52.0", "client_profile": "web"}
+    async def context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("web launch context must not overwrite a desktop capture")
 
     monkeypatch.setattr(identity, "_fetch_passport_user", user)
     result = await identity.complete_import_document(
@@ -67,15 +58,18 @@ async def test_complete_import_document_converts_captured_desktop_identity(monke
             "client_profile": "desktop",
             "device_id": "desktop-device",
             "web_id": "old-web",
+            "client_version": "2.36.11",
             "app_id": "582478",
             "user_agent": "Mozilla/5.0 Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/2.36.11",
             "cookies": {"sessionid": "session-2"},
         },
         context_fetcher=context,
     )
-    assert result["client_profile"] == "web"
-    assert result["device_id"] == result["web_id"] == "web-999"
-    assert result["user_agent"] == WEB_USER_AGENT
+    assert result["client_profile"] == "desktop"
+    assert result["device_id"] == "desktop-device"
+    assert result["web_id"] == "old-web"
+    assert result["client_version"] == "2.36.11"
+    assert result["user_agent"].endswith("SamanthaDoubaoWork/2.36.11")
     assert result["fingerprint"] == ""
 
 
@@ -116,22 +110,22 @@ async def test_desktop_scan_normalizes_before_upsert_and_preserves_metadata(tmp_
         seen.append(dict(document))
         return {
             **document,
-            "cookies": {"sessionid": "same"},
-            "client_profile": "web",
-            "app_id": "497858",
-            "client_version": "3.51.3",
-            "web_id": "web-normalized",
-            "device_id": "web-normalized",
+            "cookies": {"sessionid": "same", "s_v_web_id": "verify_raw"},
+            "client_profile": "desktop",
+            "app_id": "582478",
+            "client_version": "2.36.11",
             "fingerprint": "verify_raw",
-            "user_agent": WEB_USER_AGENT,
+            "user_agent": "SamanthaDoubaoWork/2.36.11",
         }
 
     result = await desktop.scan_desktop_account(pool, normalize=normalize)
     assert seen and seen[0]["client_profile"] == "desktop"
     assert result.account.id == existing.id
-    assert result.account.client_profile == "web"
-    assert result.account.app_id == "497858"
-    assert result.account.device_id == "web-normalized"
+    assert result.account.client_profile == "desktop"
+    assert result.account.app_id == "582478"
+    assert result.account.device_id == "desktop-device"
+    assert result.account.client_version == "2.36.11"
+    assert result.account.fingerprint == "verify_raw"
     assert result.account.name == "保留名称"
 
 
@@ -187,8 +181,8 @@ def test_scan_offline_route_normalizes_and_hides_cookies(tmp_path, monkeypatch):
     async def fake_user(cookies, user_agent):
         return {"user_id_str": "777", "name": "离线账号"}
 
-    async def fake_context(cookies, user_agent):
-        return {"web_id": "web-scan", "app_id": "497858", "client_version": "3.51.3", "client_profile": "web"}
+    async def fake_context(cookies, user_agent):  # pragma: no cover - must not be called
+        raise AssertionError("web launch context must not overwrite desktop capture")
 
     monkeypatch.setattr(identity, "_fetch_passport_user", fake_user)
     monkeypatch.setattr(app_module, "_fetch_web_context", fake_context)
@@ -200,10 +194,12 @@ def test_scan_offline_route_normalizes_and_hides_cookies(tmp_path, monkeypatch):
     assert "scan-secret" not in response.text
     assert response.json()["account"]["id"].startswith("account-")
     account = app.state.pool.accounts[0]
-    assert account.client_profile == "web"
-    assert account.app_id == "497858"
-    assert account.device_id == account.web_id == "web-scan"
-    assert account.user_agent == WEB_USER_AGENT
+    assert account.client_profile == "desktop"
+    assert account.app_id == "582478"
+    assert account.device_id == "desktop-device" and account.web_id == "desktop-web"
+    assert account.client_version == "2.36.11"
+    assert account.user_agent.endswith("SamanthaDoubaoWork/2.36.11")
+    assert account.fingerprint == "verify_scan"
     assert account.name == "离线账号"
 
 

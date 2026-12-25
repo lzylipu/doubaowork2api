@@ -21,6 +21,9 @@ from .history import normalize_messages, render_reasoning_history
 from .request_contract import validate_contract, render_contract_instructions
 
 
+BOT_ID = "7338286299411103781"
+
+
 class RequestValidationError(GatewayError):
     status_code = 400
     error_type = "invalid_request_error"
@@ -310,19 +313,42 @@ def render_prompt(messages: list[ChatMessage]) -> str:
     return body
 
 
+def _uuid1() -> str:
+    """UUID v1 like the desktop client, with a random node (no MAC leak)."""
+    node = ((uuid.uuid4().int >> 64) & ((1 << 48) - 1)) | (1 << 40)
+    return str(uuid.uuid1(node=node))
+
+
 def upstream_payload(
     request: ChatCompletionRequest,
     *,
     model_key: str,
-    workspace: Path,
-    device_name: str,
-    app_id: str,
-    device_id: str,
+    workspace: Path | None = None,
+    device_name: str = "",
+    app_id: str = "",
+    device_id: str = "",
     reasoning_effort: int | None = None,
     images: list[UploadedImage] | None = None,
     web_mode: bool = False,
     fingerprint: str = "",
 ) -> dict[str, Any]:
+    """Build the canonical desktop work-mode /chat/completion request.
+
+    Cross-checked against three independently live-tested projects
+    (yyydsz/doubao2api, Nu0vo1212/doubao2api, LAVARONG/DoubaoWork2API) and
+    the current desktop client capture:
+
+    * work surface five-tuple: agent_mode=1, conversation_mode=2, mode_id=3,
+      need_deep_think=10001, use_deep_think=10001;
+    * model_item_key is repeated in conversation_init_ext, model_config and
+      aggregate_params (a missing copy silently downgrades the model);
+    * no general_task_param / agent_task_param: those ask Doubao's own work
+      sandbox to run a task and are the direct trigger of 710020702 errors;
+    * no web-only fields such as chat_ability or need_deep_think=1/3.
+
+    Legacy keyword arguments are accepted for call-site compatibility only.
+    """
+    _ = workspace, device_name, app_id, device_id, web_mode, fingerprint
     request = validate_request(request)
     spec = request_model(request)
     if spec is None:
@@ -350,46 +376,23 @@ def upstream_payload(
     )
     conversation_id = (request.conversation_id or "").strip()
     need_create = not conversation_id or conversation_id == "0"
-    local_message_id = str(uuid.uuid4())
-    workspace_text = str(workspace)
-    task_param = {
-        "runtime_type": 2,
-        "sandbox_auth_type": 1,
-        "device_name": device_name,
-        "folder_name": "",
-        "local_app_id": app_id,
-        "local_device_id": device_id,
-        "workspace": workspace_text,
-    }
-    general_task_param = {
-        "action": 0,
-        "thread_local_message_id": [local_message_id],
-        "client_option": {
-            "enable_sandbox": True,
-            "os": "Linux",
-            "shared_folder_path": [workspace_text],
-            "workspace": workspace_text,
-            "sandbox_auth_type": 1,
-        },
-        "runtime_type": 2,
-        "agent_task_param": task_param,
-        "server_do_compare": True,
-    }
-    task_json = json.dumps(
-        task_param, ensure_ascii=False, separators=(",", ":")
-    )
-    general_json = json.dumps(
-        general_task_param, ensure_ascii=False, separators=(",", ":")
-    )
-    payload = {
+    local_message_id = _uuid1()
+    unique_key = _uuid1()
+    local_conversation_id = str(10**15 + uuid.uuid4().int % (2 * 10**15)) if need_create else ""
+    init_option = {"project_id": "", "need_ack_conversation": True}
+    init_option_text = json.dumps(init_option, ensure_ascii=False, separators=(",", ":"))
+    payload: dict[str, Any] = {
         "client_meta": {
-            "local_conversation_id": (
-                f"local_{uuid.uuid4().hex[:16]}" if need_create else ""
-            ),
+            "local_conversation_id": local_conversation_id,
             "conversation_id": "" if need_create else conversation_id,
-            "bot_id": "7338286299411103781",
+            "bot_id": BOT_ID,
             "last_section_id": "",
             "last_message_index": None,
+            "local_permissions": [
+                {"permission": "read", "status": 2},
+                {"permission": "write", "status": 2},
+                {"permission": "execute", "status": 2},
+            ],
         },
         "messages": [
             {
@@ -422,7 +425,7 @@ def upstream_payload(
             "collect_id": "",
             "is_audio": False,
             "answer_with_suggest": False,
-            "agent_mode": 0,
+            "agent_mode": 1,
             "tts_switch": False,
             "need_deep_think": 10001,
             "click_clear_context": False,
@@ -436,15 +439,11 @@ def upstream_payload(
             "is_select_text": False,
             "resend_for_regen": False,
             "scene_type": 0,
-            "unique_key": str(uuid.uuid4()),
+            "unique_key": unique_key,
             "start_seq": 0,
             "need_create_conversation": need_create,
-            "conversation_init_option": {
-                "project_id": "",
-                "need_ack_conversation": True,
-            },
+            "conversation_init_option": init_option,
             "conversation_init_ext": {
-                "agent_task_param": task_json,
                 "model_item_key": model_key,
                 "reasoning_effort": str(resolved_effort),
                 "mode_id": "3",
@@ -460,7 +459,11 @@ def upstream_payload(
             "support_lazy_fetch_stream": True,
             "is_ai_playground": False,
             "is_old_user": True,
-            "general_task_param": general_task_param,
+            "queue_client_state": {
+                "queue_enabled": True,
+                "queue_is_empty": True,
+                "queue_submit_mode": 2,
+            },
             "recovery_option": {
                 "is_recovery": False,
                 "req_create_time_sec": int(time.time()),
@@ -471,30 +474,27 @@ def upstream_payload(
             "connector_info_list": [],
             "model_config": {
                 "model_item_key": model_key,
+                "model_extra_params": {},
                 "reasoning_effort": resolved_effort,
             },
             "aggregate_params": {
                 "mention_skill_list": "[]",
                 "mention_plugin_list": "[]",
                 "mention_ext": "[{}]",
-                "conversation_mode": "",
+                "conversation_mode": "2",
                 "mode_id": "3",
                 "model_item_key": model_key,
-                "agent_mode": "0",
+                "agent_mode": "1",
                 "reasoning_effort": str(resolved_effort),
                 "provider_id": "",
             },
+            "conversation_mode": 2,
         },
         "user_context": [],
         "ext": {
-            "general_task_param": general_json,
             "use_deep_think": "10001",
-            "agent_mode": "0",
-            "conversation_init_option": json.dumps(
-                {"project_id": "", "need_ack_conversation": True},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
+            "agent_mode": "1",
+            "conversation_init_option": init_option_text,
             "sub_conv_firstmet_type": "1" if need_create else "0",
             "collection_id": "",
             "is_finish": "1",
@@ -506,43 +506,6 @@ def upstream_payload(
             "memory_profile": spec.memory_profile,
             "total_window_size": str(spec.context_window),
         }
-    # Never let Doubao run its own work-agent loop.  The gateway is already the
-    # agent (tools are bridged as text envelopes), and with a web-session
-    # identity the upstream sandbox starts with a gateway-local Linux workspace
-    # that the server cannot mount: a tiny probe then stalls and ends with
-    # STREAM_ERROR 710020702.
-    payload["option"]["agent_mode"] = 0
-    payload["option"]["aggregate_params"]["agent_mode"] = "0"
-    payload["ext"]["agent_mode"] = "0"
-    if web_mode:
-        # `client_profile=web` must use a browser-shaped request.  Sending the
-        # desktop work client's general_task_param / agent_task_param / sandbox
-        # workspace with a web cookie makes the work backend stall (~35s) and
-        # fail with 710020702 even though the official website answers fine.
-        # Strip every work-task marker and use the official web field set.
-        payload["chat_ability"] = {}
-        option = payload["option"]
-        option.pop("agent_mode", None)
-        option.pop("general_task_param", None)
-        option.pop("support_lazy_fetch_stream", None)
-        option.pop("conversation_mode", None)
-        option.setdefault("action_bar_skill_id", 0)
-        init_ext = option.get("conversation_init_ext")
-        if isinstance(init_ext, dict):
-            init_ext.pop("agent_task_param", None)
-        aggregate = option.get("aggregate_params")
-        if isinstance(aggregate, dict):
-            aggregate.pop("agent_mode", None)
-        # Website modes: 1 = thinking, 3 = expert/deep.  The detailed numeric
-        # reasoning_effort stays in model_config for the work-model menu.
-        deep_think = 3 if resolved_effort >= 5 else 1
-        option["need_deep_think"] = deep_think
-        payload["ext"].pop("general_task_param", None)
-        payload["ext"].pop("agent_mode", None)
-        payload["ext"].pop("is_finish", None)
-        payload["ext"]["use_deep_think"] = str(deep_think)
-        if fingerprint:
-            payload["ext"]["fp"] = fingerprint
     image_count = sum(1 for message in request.messages if isinstance(message.content, list) for part in message.content if part.get("type") == "image_url")
     if image_count != len(images or []):
         raise RequestValidationError("Image inputs must be uploaded before building the upstream request.", code="images_not_prepared")

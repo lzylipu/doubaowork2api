@@ -11,7 +11,7 @@ import httpx
 
 from .accounts import Account
 from .errors import AccountBusyError, UpstreamError
-from .transport import DirectTransport, USER_AGENT, WEB_USER_AGENT, classify_status, classify_body_error
+from .transport import DirectTransport, classify_status, classify_body_error, desktop_user_agent
 
 ROUTES = {
     'launch': '/alice/user/launch',
@@ -35,9 +35,7 @@ async def metadata_request(transport: DirectTransport, account: Account,
     except asyncio.TimeoutError:
         raise AccountBusyError('账号正忙，额度/元数据查询未发送，请稍后重试。',
                                code='account_queue_timeout', retry_after=10) from None
-    reported_ua = account.user_agent or (
-        WEB_USER_AGENT if (account.client_profile or 'desktop') == 'web' else USER_AGENT
-    )
+    reported_ua = desktop_user_agent(account)
     headers = {'Accept': 'application/json', 'Content-Type': 'application/json',
                'User-Agent': reported_ua,
                'Origin': transport.settings.upstream_base,
