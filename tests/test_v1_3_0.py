@@ -88,11 +88,15 @@ def test_fallback_commits_after_grace_and_streams_later_slices_without_duplicate
     assert list(parser.finish()) == []
 
 
-def test_fallback_commits_immediately_when_large_enough():
+def test_fallback_waits_for_grace_even_when_large_enough():
     parser = UpstreamTextParser(defer_fallback=True)
+    started = time.monotonic()
     text = "A" * 24
     assert list(parser.feed({"_event": "CHUNK_DELTA", "text": text})) == []
-    assert list(parser.poll_fallback(now=time.monotonic())) == [("content", text)]
+    # Size and sentence boundaries never bypass the grace window: an early
+    # slice may still be superseded by the authoritative tts_content channel.
+    assert list(parser.poll_fallback(now=started + 0.5)) == []
+    assert list(parser.poll_fallback(now=started + 2.0)) == [("content", text)]
     assert list(parser.finish()) == []
 
 
@@ -158,9 +162,9 @@ async def test_service_streams_fallback_before_upstream_finishes(tmp_path):
         messages=[{"role": "user", "content": "hi"}], stream=True,
     )
     stream = service.stream(request, key_id="key")
-    first = await asyncio.wait_for(anext(stream), timeout=1)
+    first = await asyncio.wait_for(anext(stream), timeout=3)
     assert '"role":"assistant"' in first
-    content = await asyncio.wait_for(anext(stream), timeout=1)
+    content = await asyncio.wait_for(anext(stream), timeout=3)
     assert "第一段内容先到" in content
     # Upstream is still blocked at the gate; content arrived before completion.
     assert not gate.is_set()

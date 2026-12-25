@@ -304,18 +304,33 @@ class AccountPool:
             None,
         )
 
-    async def acquire(self, *, allowed_ids: set[str] | None = None, preferred_id: str | None = None, verification_id: str | None = None) -> Account:
+    async def acquire(
+        self, *, allowed_ids: set[str] | None = None,
+        preferred_id: str | None = None,
+        verification_id: str | None = None,
+        exclude_ids: set[str] | None = None,
+    ) -> Account:
         async with self._lock:
             if not self._accounts:
                 raise NoAvailableAccountError(
                     "No Doubao accounts are configured. Put account JSON files "
                     "under the accounts directory."
                 )
+            excluded = exclude_ids or set()
             eligible = [
                 account for account in self._accounts
-                if allowed_ids is None or account.id in allowed_ids
+                if (allowed_ids is None or account.id in allowed_ids)
+                and account.id not in excluded
             ]
             if not eligible:
+                if excluded and any(
+                    account.id in excluded
+                    and (allowed_ids is None or account.id in allowed_ids)
+                    for account in self._accounts
+                ):
+                    raise NoAvailableAccountError(
+                        "No untried Doubao accounts remain for this request."
+                    )
                 raise NoAvailableAccountError("No Doubao accounts match the allowed IDs.")
             candidates = [
                 account
@@ -402,6 +417,11 @@ class AccountPool:
             account = self.find(account_id)
             if account is None:
                 raise KeyError(account_id)
+            if account.in_flight or account.lock.locked():
+                # Changing device/web identity mid-stream makes the transport
+                # rebuild and close its shared HTTP client, aborting the live
+                # upstream response. Refresh only while the account is idle.
+                raise ValueError("账号正在处理请求，请在请求结束后刷新账号状态。")
             patch = {key: str(updates[key]) for key in allowed
                      if updates.get(key) and str(updates[key]) != getattr(account, key)}
             if not patch:

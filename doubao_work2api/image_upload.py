@@ -1,9 +1,11 @@
 """ImageX upload protocol used by the Doubao desktop image attachment flow."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import time
 import uuid
 import zlib
 from dataclasses import dataclass
@@ -13,7 +15,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
-from .errors import UpstreamError
+from .errors import AccountBusyError, UpstreamError
 
 if TYPE_CHECKING:
     from .accounts import Account
@@ -82,18 +84,51 @@ async def upload_image(
     transport: DirectTransport, account: Account, image: ImageInput,
     *, filename: str | None = None,
 ) -> UploadedImage:
+    """Upload one image under the account's upstream pacing lock."""
+    pace_locks = getattr(transport, "_pace_locks", None)
+    next_allowed = getattr(transport, "_next_allowed", None)
+    if pace_locks is None or next_allowed is None:
+        return await _upload_image_unlocked(transport, account, image, filename=filename)
+    settings = getattr(transport, "settings", None)
+    wait_timeout = max(1.0, float(getattr(settings, "queue_wait_seconds", 60.0)))
+    lock = pace_locks.setdefault(account.id, asyncio.Lock())
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=wait_timeout)
+    except asyncio.TimeoutError:
+        raise AccountBusyError(
+            "Doubao account is still busy with another request; retry shortly.",
+            code="account_queue_timeout", retry_after=10,
+        ) from None
+    try:
+        wait = next_allowed.get(account.id, 0.0) - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        return await _upload_image_unlocked(transport, account, image, filename=filename)
+    finally:
+        interval = max(0.0, float(getattr(settings, "min_request_interval_seconds", 0.0)))
+        next_allowed[account.id] = time.monotonic() + interval
+        lock.release()
+
+
+async def _upload_image_unlocked(
+    transport: DirectTransport, account: Account, image: ImageInput,
+    *, filename: str | None = None,
+) -> UploadedImage:
     """Upload one image and register it for this exact account.
 
     The account session is used exclusively for Doubao API calls. ImageX and
     storage hosts receive only short-lived upload authorization, never cookies.
     """
-    from .transport import USER_AGENT, classify_body_error, classify_status
+    from .transport import USER_AGENT, WEB_USER_AGENT, classify_body_error, classify_status
 
     client = await transport._client_for(account)
     base = transport.settings.upstream_base
     query = transport._query(account)
+    reported_ua = account.user_agent or (
+        WEB_USER_AGENT if (account.client_profile or "desktop") == "web" else USER_AGENT
+    )
     headers = {
-        "User-Agent": USER_AGENT, "Origin": base, "Referer": base + "/chat/",
+        "User-Agent": reported_ua, "Origin": base, "Referer": base + "/chat/",
         "agw-js-conv": "str",
     }
     csrf = account.cookies.get("passport_csrf_token") or account.cookies.get("passport_csrf_token_default")

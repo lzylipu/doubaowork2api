@@ -8,7 +8,7 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -262,6 +262,12 @@ class ChatService:
                 raise UpstreamError(
                     "Doubao returned an empty response.", code="empty_response"
                 )
+            # Finish bookkeeping before Yielding the terminal chunk. A client
+            # may stop reading as soon as it sees finish_reason (without pulling
+            # [DONE]); logging after the yield would then mark a fully streamed
+            # answer as "request ended before completion".
+            self._log_usage(log_entry, request, "".join(visible_output), "".join(reasoning_output))
+            self._log_success(log_entry)
             yield sse_data(
                 chunk_payload(
                     request_id=request_id,
@@ -269,11 +275,6 @@ class ChatService:
                     finish_reason="tool_calls" if has_tools else finish_reason,
                 )
             )
-            self._log_usage(log_entry, request, "".join(visible_output), "".join(reasoning_output))
-            # Mark success before the terminal [DONE] frame: Responses streaming
-            # converts stop reading at [DONE], which closes this generator before
-            # it could otherwise resume past the yield.
-            self._log_success(log_entry)
             if request.stream_options and request.stream_options.get("include_usage"):
                 from .context import estimate_request_tokens
                 prompt_count = estimate_request_tokens(request)
@@ -514,7 +515,12 @@ class ChatService:
                 raise AccountBusyError('大请求预算暂时用尽，请稍后重试或调整转发策略。', code='large_request_budget')
         for _ in range(max(1, len(self.pool.accounts))):
             try:
-                account = await self.pool.acquire(allowed_ids=allowed_ids, preferred_id=self.affinity.get(affinity_key), verification_id=request._verification_probe_id or None)
+                account = await self.pool.acquire(
+                    allowed_ids=allowed_ids,
+                    preferred_id=self.affinity.get(affinity_key),
+                    verification_id=request._verification_probe_id or None,
+                    exclude_ids=attempted,
+                )
             except NoAvailableAccountError:
                 if last_error:
                     raise last_error
@@ -624,6 +630,44 @@ class ChatService:
             raise last_error
         raise NoAvailableAccountError("No usable Doubao account.")
 
+    async def _events_with_fallback_poll(
+        self, events: AsyncIterator[dict[str, Any]], parser: UpstreamTextParser,
+    ) -> AsyncIterator[dict[str, Any] | None]:
+        """Yield upstream events and wake periodically for fallback grace.
+
+        ``None`` is a poll tick, not an upstream event. The pending ``anext``
+        task is kept alive across timeouts, so polling never cancels or closes
+        the upstream stream.
+        """
+        async with aclosing(events):
+            iterator = events.__aiter__()
+            pending: asyncio.Future | None = None
+            try:
+                while True:
+                    if pending is None:
+                        pending = asyncio.ensure_future(anext(iterator))
+                    if parser.fallback_grace_pending():
+                        done, _ = await asyncio.wait({pending}, timeout=0.2)
+                        if not done:
+                            yield None
+                            continue
+                    try:
+                        if pending.done():
+                            event = pending.result()
+                        else:
+                            event = await pending
+                    except StopAsyncIteration:
+                        pending = None
+                        break
+                    pending = None
+                    yield event
+            finally:
+                if pending is not None:
+                    if not pending.done():
+                        pending.cancel()
+                    with suppress(BaseException):
+                        await pending
+
     async def _fragments(
         self, account: Account, request: ChatCompletionRequest,
         images: list[ImageInput] | None = None,
@@ -702,8 +746,16 @@ class ChatService:
                 request._official_usage = None
                 first_event = True
                 try:
-                    async with aclosing(self.transport.stream(account, payload)) as events:
+                    async with aclosing(self._events_with_fallback_poll(
+                        self.transport.stream(account, payload), parser,
+                    )) as events:
                         async for event in events:
+                            if event is None:
+                                for kind, text in parser.poll_fallback():
+                                    if text:
+                                        emitted = True
+                                        yield kind, text
+                                continue
                             if first_event:
                                 first_event = False
                                 # DirectTransport classifies an initial
@@ -842,13 +894,14 @@ class ChatService:
             for character in account.id
             if character.isalnum() or character in {"-", "_"}
         )[:40] or "account"
-        workspace = (
+        # The workspace is only a per-request path string echoed to the
+        # upstream agent payload; the gateway never stores files there. Do not
+        # create an empty directory per request (it leaked thousands of dirs).
+        return (
             self.workspace_root
             / time.strftime("%Y-%m-%d")
             / f"{safe_id}-{uuid.uuid4().hex[:8]}"
         )
-        workspace.mkdir(parents=True, exist_ok=True)
-        return workspace
 
     def _start_log(
         self, request: ChatCompletionRequest, key_id: str = ""

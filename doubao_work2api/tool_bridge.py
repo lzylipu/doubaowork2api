@@ -463,9 +463,12 @@ def _build_tool_calls(
 class ToolEnvelopeStreamGate:
     """Hold back only text that may begin a tool-call envelope.
 
-    Ordinary answer text streams immediately; prose that starts an envelope
-    marker (or a fenced block that could contain one) is buffered until the
-    stream ends so raw JSON is never shown to the client.
+    Ordinary answer text streams immediately. A bare JSON object that could be
+    an envelope stays buffered until it diverges or the stream ends. A Markdown
+    fence is inspected only until its first body character proves whether it
+    starts a tool envelope: ordinary code blocks then stream normally, while a
+    fenced envelope remains buffered so ``parse_tool_response`` can consume it
+    without leaking raw JSON.
     """
 
     def __init__(self) -> None:
@@ -507,7 +510,23 @@ class ToolEnvelopeStreamGate:
 
 def _could_start_envelope(buffer: str) -> bool:
     if buffer.startswith("`"):
-        return buffer.startswith("```") or "```".startswith(buffer)
+        if not buffer.startswith("```"):
+            return "```".startswith(buffer)
+        newline = buffer.find("\n", 3)
+        if newline == -1:
+            # Fence header (optional info string) is still incomplete.
+            return True
+        body = buffer[newline + 1 :].lstrip()
+        if not body:
+            return True
+        if not body.startswith("{"):
+            # Ordinary code block: release the fence and stream normally.
+            return False
+        normalized = re.sub(r"\s+", "", body)
+        return (
+            _ENVELOPE_MARKER.startswith(normalized)
+            or normalized.startswith(_ENVELOPE_MARKER)
+        )
     normalized = re.sub(r"\s+", "", buffer)
     if not normalized.startswith("{"):
         return buffer.lstrip().startswith("{")
