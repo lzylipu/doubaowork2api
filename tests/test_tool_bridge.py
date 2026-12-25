@@ -577,7 +577,7 @@ def test_parse_recovers_openai_style_envelope_embedded_in_prose() -> None:
 
 
 def test_truncated_envelope_raises_instead_of_leaking_json() -> None:
-    truncated = '哈哈，这次直接产出成品。\n\n{"type":"tool_calls","tool_calls":[{"name":"weather","arguments":"{"'
+    truncated = '好的，这次直接产出成品。\n\n{"type":"tool_calls","tool_calls":[{"name":"weather","arguments":"{"'
     with pytest.raises(ToolBridgeResponseError) as raised:
         parse_tool_response(truncated, TOOLS)
     assert raised.value.code == "invalid_tool_response"

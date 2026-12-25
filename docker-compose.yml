@@ -1,5 +1,6 @@
 services:
   doubaowork2api:
+    image: lzylipu/doubaowork2api:latest
     build: .
     restart: unless-stopped
     ports:

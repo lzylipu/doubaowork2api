@@ -2,10 +2,12 @@
 
 将豆包工作模型接入 OpenAI 兼容客户端的自部署网关，提供账号池和 Web 管理面板。
 
-**版本见 [版本说明](CHANGELOG.md)** · **Python 3.10+** · **Windows / macOS / Linux**
+**当前 v1.4.0** · [版本说明](CHANGELOG.md) · [项目复盘与成果文档](docs/PROJECT_REPORT.md) · **Python 3.10+** · **Windows / macOS / Linux**
 
 导入自己的账号后，网关直接请求豆包官方上游，不需要桌面客户端或浏览器常驻。
 管理员密码与模型 API Key 独立，账号凭证加密保存在本地。
+v1.4.0 已统一为豆包桌面工作端协议，实际部署反馈基本正常；详细调研来源、踩坑记录和当前执行逻辑见
+[项目复盘与成果文档](docs/PROJECT_REPORT.md)。
 
 ## 功能
 
@@ -74,10 +76,13 @@ python -m doubao_work2api
 ```bash
 cp .env.example .env
 # 编辑 .env，设置自己的管理员密码与 API Key。
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
-Compose 默认只映射宿主机回环端口。服务器部署、目录权限、备份和迁移见 [部署文档](docs/DEPLOYMENT.md)。
+Compose 使用 `lzylipu/doubaowork2api:latest` 镜像，同时保留本地 `build` 配置（需要自己构建时用 `docker compose up -d --build`）。
+默认只映射宿主机回环端口；升级时执行 `docker compose pull && docker compose up -d`，会复用原有 `accounts/` 与 `data/`。
+服务器部署、目录权限、备份和迁移见 [部署文档](docs/DEPLOYMENT.md)。
 
 ## 调用示例
 
@@ -122,6 +127,8 @@ Responses 客户端使用 `POST /v1/responses`：
 
 ## 文档
 
+- [项目复盘与成果文档：调研过程、踩坑与当前成品逻辑](docs/PROJECT_REPORT.md)
+- [上游协议与调研结论](docs/PROTOCOL.md)
 - [账号凭据、抓取与导入](docs/ACCOUNTS.md)
 - [API 与配置](docs/API.md)
 - [部署、账号导入与备份](docs/DEPLOYMENT.md)

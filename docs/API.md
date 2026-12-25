@@ -40,7 +40,8 @@
 `message.tool_calls` 和 `finish_reason: "tool_calls"`。工具由调用方执行，
 随后以 `role: "tool"`、`tool_call_id` 回传；网关保留调用 ID、名称和参数历史。
 这属于文本桥接，效果取决于模型遵循约定的能力，不等同于上游原生工具协议。
-工具请求的答案先缓冲校验后再发送 SSE；普通文本请求仍即时增量返回。
+工具信封与结构化 JSON 响应先缓冲校验后再发送；普通文本与确认不是工具信封的 Markdown 代码块会实时增量输出。
+工具轮与其他请求一样保持桌面工作模式五元组，不关闭 `agent_mode`，也不启用豆包云端沙箱。
 
 工具历史按调用 ID 配对；兼容旧式 `functions` / `function_call` 和函数结果，
 对孤立、冲突或有歧义的历史明确报错。参数格式容错仅用于结构化工具信封，
@@ -177,9 +178,16 @@ OpenAI 图片 token 计价。响应 `usage` 中的图片部分仅为固定预算
 | `DOUBAO_WORK_ADMIN_PASSWORD` | `admin` | 首次初始化管理密码，与 API Key 独立 |
 | `DOUBAO_WORK_ACCOUNTS_DIR` | `accounts` | 账号 JSON 目录 |
 | `DOUBAO_WORK_DATA_DIR` | `data` | 工作区等运行时数据 |
-| `DOUBAO_WORK_TIMEOUT` | `180` | 单次上游请求超时秒数 |
+| `DOUBAO_WORK_TIMEOUT` | `180` | 上游两次数据之间的网络空闲超时秒数（`SSE_HEARTBEAT` 会续期；单流硬上限 1 小时） |
 | `DOUBAO_WORK_MIN_INTERVAL_SECONDS` | `3.0` | 同一账号两次上游请求的默认最小间隔秒数（0～60，初始默认值，可在面板运行配置修改） |
-| `DOUBAO_WORK_COOLDOWN_SECONDS` | `60` | 限流/故障冷却秒数 |
+| `DOUBAO_WORK_QUEUE_WAIT_SECONDS` | `60` | 同一账号排队等待上限秒数 |
+| `DOUBAO_WORK_COOLDOWN_SECONDS` | `60` | 普通限流/故障冷却秒数 |
+| `DOUBAO_WORK_CHALLENGE_COOLDOWN_SECONDS` | `1800` | `710022004` 验证失败后的冷却秒数 |
+| `DOUBAO_WORK_DEFAULT_MODEL` | `person-deepseek-v4-1-flash-261017` | 初始默认模型 |
+| `DOUBAO_WORK_APP_ID` | 空（实际 `582478`） | 显式覆盖桌面工作请求 `aid`；网页值 `497858` 会被忽略 |
+| `DOUBAO_WORK_PC_VERSION` | `2.38.7` | 桌面工作请求默认 `pc_version`；账号抓到 `2.x` 版本时优先用账号值 |
+| `DOUBAO_WORK_RUNTIME_VERSION` | `3.48.1` | 桌面工作请求 `runtime_version` |
+| `DOUBAO_WORK_UPSTREAM` | `https://www.doubao.com` | 聊天请求上游域名；passport 登录校验仍访问官方域名 |
 
 设置保存在 `data/settings.json`。首次初始化时环境变量中的 API Key 会导入为
 默认 Key；后续以持久化设置为准，停用或删除后不会因重启恢复。

@@ -19,7 +19,7 @@
 5. 在面板「导入账号 → 从抓取文件导入 JSON」上传该文件；或在运行脚本时加参数直接上传：
 
 ```cmd
-capture-windows.cmd --upload http://192.168.1.10:18789 --password 管理员密码
+capture-windows.cmd --upload http://<网关IP>:18789 --password 管理员密码
 ```
 
 ## 两种抓取方式

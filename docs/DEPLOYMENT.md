@@ -26,8 +26,13 @@ Python 入口不会自动读取 `.env`，需要在终端或进程管理器中设
 ```bash
 cp .env.example .env
 # 编辑 .env，设置自己的管理员密码与 API Key。
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+
+Compose 默认使用 `lzylipu/doubaowork2api:latest` 预构建镜像，同时保留 `build: .`；
+需要本地构建时执行 `docker compose up -d --build`。升级版本直接 `docker compose pull && docker compose up -d`，
+原有 `accounts/` 和 `data/` 会继续复用；v1.4.0 会自动兼容旧版网页归一化账号，无需重新导入。
 
 Compose 自动读取 `.env`。默认仅将端口映射到宿主机 `127.0.0.1:18789`，
 容器以 UID 10001 运行，宿主机 `accounts/` 和 `data/` 目录需允许该用户读写。
