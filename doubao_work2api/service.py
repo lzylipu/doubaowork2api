@@ -785,6 +785,7 @@ class ChatService:
                         request._had_partial_output = True
                     retryable = (
                         exc.code == '710020702'
+                        and not request._probe_mode
                         and not emitted
                         and not parser.has_content()
                         and not request._had_partial_output

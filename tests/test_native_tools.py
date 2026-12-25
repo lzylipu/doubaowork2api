@@ -151,5 +151,6 @@ def test_tool_requests_disable_doubao_native_agent_mode(tmp_path):
     assert with_tools["option"]["aggregate_params"]["agent_mode"] == "0"
     assert with_tools["ext"]["agent_mode"] == "0"
     plain = build(None)
-    assert plain["option"]["agent_mode"] == 1
-    assert plain["ext"]["agent_mode"] == "1"
+    assert plain["option"]["agent_mode"] == 0
+    assert plain["option"]["aggregate_params"]["agent_mode"] == "0"
+    assert plain["ext"]["agent_mode"] == "0"

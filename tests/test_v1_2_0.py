@@ -170,3 +170,38 @@ async def test_tool_request_never_reuses_native_branch_even_when_switch_on(tmp_p
     )
     assert [p["option"]["need_create_conversation"] for p in transport.payloads] == [True, True]
     assert all(p["client_meta"]["conversation_id"] == "" for p in transport.payloads)
+
+def test_plain_chat_disables_upstream_work_agent_mode(tmp_path):
+    """A no-tool request must not start Doubao's built-in sandbox."""
+    from doubao_work2api.protocol import upstream_payload
+
+    request = ChatCompletionRequest(
+        model="person-deepseek-v4-1-flash-261017",
+        messages=[{"role": "user", "content": "只回复 OK"}],
+        max_completion_tokens=64,
+    )
+    payload = upstream_payload(
+        request, model_key="person-deepseek-v4-1-flash-261017",
+        workspace=tmp_path, device_name="LINUX", app_id="497858", device_id="web-1",
+    )
+    assert payload["option"]["agent_mode"] == 0
+    assert payload["option"]["aggregate_params"]["agent_mode"] == "0"
+    assert payload["ext"]["agent_mode"] == "0"
+
+
+async def test_probe_does_not_retry_710020702_and_hold_account(tmp_path):
+    """Account tests fail fast instead of blocking DSH for two 60s attempts."""
+    from doubao_work2api.models import ChatMessage
+    from doubao_work2api.service import ChatService
+
+    transport = ScriptedTransport([stream_error()])
+    service, pool = make_service(tmp_path, transport, native_sessions=False)
+    request = service.prepare(ChatCompletionRequest(
+        model="person-deepseek-v4-1-flash-261017",
+        messages=[ChatMessage(role="user", content="只回复 OK")],
+        max_completion_tokens=64, reasoning_effort="low",
+    ))
+    with pytest.raises(UpstreamError):
+        await service.probe(request, account_id="one")
+    assert transport.calls == 1
+    assert pool.find("one").available

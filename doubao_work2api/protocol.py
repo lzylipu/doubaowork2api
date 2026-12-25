@@ -420,7 +420,7 @@ def upstream_payload(
             "collect_id": "",
             "is_audio": False,
             "answer_with_suggest": False,
-            "agent_mode": 1,
+            "agent_mode": 0,
             "tts_switch": False,
             "need_deep_think": 10001,
             "click_clear_context": False,
@@ -478,7 +478,7 @@ def upstream_payload(
                 "conversation_mode": "",
                 "mode_id": "3",
                 "model_item_key": model_key,
-                "agent_mode": "1",
+                "agent_mode": "0",
                 "reasoning_effort": str(resolved_effort),
                 "provider_id": "",
             },
@@ -487,7 +487,7 @@ def upstream_payload(
         "ext": {
             "general_task_param": general_json,
             "use_deep_think": "10001",
-            "agent_mode": "1",
+            "agent_mode": "0",
             "conversation_init_option": json.dumps(
                 {"project_id": "", "need_ack_conversation": True},
                 ensure_ascii=False,
@@ -504,13 +504,15 @@ def upstream_payload(
             "memory_profile": spec.memory_profile,
             "total_window_size": str(spec.context_window),
         }
-    if tools:
-        # Tool calls are bridged as text envelopes. Leaving Doubao's own agent
-        # mode on makes the upstream model invoke its built-in desktop tools
-        # (terminal/files) in its sandbox and wait there instead of answering.
-        payload["option"]["agent_mode"] = 0
-        payload["option"]["aggregate_params"]["agent_mode"] = "0"
-        payload["ext"]["agent_mode"] = "0"
+    # Never let Doubao run its own work-agent loop.  The gateway is already the
+    # agent (tools are bridged as text envelopes), and with a web-session
+    # identity the upstream sandbox starts with a gateway-local Linux workspace
+    # that the server cannot mount: a tiny probe then stalls for ~60s and ends
+    # with STREAM_ERROR 710020702.  Plain chat must use the same normal answer
+    # path as tool turns and the official website.
+    payload["option"]["agent_mode"] = 0
+    payload["option"]["aggregate_params"]["agent_mode"] = "0"
+    payload["ext"]["agent_mode"] = "0"
     image_count = sum(1 for message in request.messages if isinstance(message.content, list) for part in message.content if part.get("type") == "image_url")
     if image_count != len(images or []):
         raise RequestValidationError("Image inputs must be uploaded before building the upstream request.", code="images_not_prepared")
