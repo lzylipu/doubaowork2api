@@ -29,7 +29,7 @@ _PUBLIC_KEY_FIELDS = (
     "created_at", "last_used_at",
 )
 _KEY_FIELDS = frozenset({"name", "enabled", "models", "accounts", "concurrency_limit"})
-_RUNTIME_FIELDS = frozenset({"default_model", "timeout_seconds", "cooldown_seconds", "account_max_concurrent"})
+_RUNTIME_FIELDS = frozenset({"default_model", "timeout_seconds", "cooldown_seconds", "account_max_concurrent", "min_request_interval_seconds"})
 
 
 def _timestamp() -> str:
@@ -98,6 +98,14 @@ def _runtime_patch(document: Any) -> dict[str, Any]:
         value = result["account_max_concurrent"]
         if type(value) is not int or not 0 <= value <= 10:
             raise ValueError("account_max_concurrent must be an integer between 0 and 10")
+    if "min_request_interval_seconds" in result:
+        value = result["min_request_interval_seconds"]
+        if (
+            type(value) not in (int, float)
+            or not 0 <= value <= 60
+            or not math.isfinite(value)
+        ):
+            raise ValueError("min_request_interval_seconds must be a finite number between 0 and 60")
     return result
 
 
@@ -144,9 +152,17 @@ class SecurityStore:
                 # Never silently reset credentials or revive deleted keys on bad JSON.
                 try:
                     state = json.loads(self.path.read_text(encoding="utf-8"))
-                    migrated = isinstance(state, dict) and isinstance(state.get("runtime"), dict) and "account_max_concurrent" not in state["runtime"]
+                    runtime_state = state.get("runtime") if isinstance(state, dict) else None
+                    migrated = isinstance(runtime_state, dict) and (
+                        "account_max_concurrent" not in runtime_state
+                        or "min_request_interval_seconds" not in runtime_state
+                    )
                     if migrated:
-                        state["runtime"]["account_max_concurrent"] = 0
+                        runtime_state.setdefault("account_max_concurrent", 0)
+                        runtime_state.setdefault(
+                            "min_request_interval_seconds",
+                            settings.min_request_interval_seconds,
+                        )
                     self._validate_state(state)
                 except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                     raise ValueError("invalid security settings file") from None
@@ -161,6 +177,7 @@ class SecurityStore:
                         "timeout_seconds": settings.request_timeout_seconds,
                         "cooldown_seconds": settings.cooldown_seconds,
                         "account_max_concurrent": settings.account_max_concurrent,
+                        "min_request_interval_seconds": settings.min_request_interval_seconds,
                     }),
                     "admin_password_hash": _password_hash(settings.admin_password),
                     "keys": [],

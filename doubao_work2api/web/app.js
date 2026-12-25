@@ -569,6 +569,7 @@ function renderSettings() {
     $("#settingDefaultModel").innerHTML = (config.models || []).map((model) => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.name || model.id)} · ${escapeHtml(model.id)}</option>`).join("");
     $("#settingDefaultModel").value = runtime.default_model || config.default_model || "";
     $("#settingTimeout").value = runtime.timeout_seconds ?? "";
+    $("#settingMinInterval").value = runtime.min_request_interval_seconds ?? 3;
     $("#settingCooldown").value = runtime.cooldown_seconds ?? "";
     $("#settingAccountConcurrency").value = runtime.account_max_concurrent ?? 0;
   }
@@ -1216,8 +1217,9 @@ async function deleteKey(button) {
 $("#runtimeForm").addEventListener("input", () => { state.runtimeDirty = true; });
 $("#runtimeForm").addEventListener("change", () => { state.runtimeDirty = true; });
 bindForm("#runtimeForm", "#runtimeFeedback", async () => {
-  const payload = { default_model: $("#settingDefaultModel").value, timeout_seconds: Number($("#settingTimeout").value), cooldown_seconds: Number($("#settingCooldown").value), account_max_concurrent: Number($("#settingAccountConcurrency").value) };
+  const payload = { default_model: $("#settingDefaultModel").value, timeout_seconds: Number($("#settingTimeout").value), min_request_interval_seconds: Number($("#settingMinInterval").value), cooldown_seconds: Number($("#settingCooldown").value), account_max_concurrent: Number($("#settingAccountConcurrency").value) };
   if (!payload.default_model || !Number.isFinite(payload.timeout_seconds) || payload.timeout_seconds <= 0 || !Number.isFinite(payload.cooldown_seconds) || payload.cooldown_seconds < 0) throw new Error("请选择默认模型并输入有效的超时、冷却秒数。");
+  if (!Number.isFinite(payload.min_request_interval_seconds) || payload.min_request_interval_seconds < 0 || payload.min_request_interval_seconds > 60) throw new Error("请求最小间隔必须是 0～60 之间的秒数。");
   if (!Number.isInteger(payload.account_max_concurrent) || payload.account_max_concurrent < 0 || payload.account_max_concurrent > 10) throw new Error("账号级并发上限必须是 0～10 的整数，0 表示不限。");
   const current = state.config?.runtime || state.config || {};
   const changes = Object.fromEntries(Object.entries(payload).filter(([name, value]) => current[name] !== value));

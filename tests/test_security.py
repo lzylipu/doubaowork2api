@@ -278,6 +278,7 @@ def test_runtime_defaults_partial_updates_and_restart(store, settings) -> None:
         "timeout_seconds": settings.request_timeout_seconds,
         "cooldown_seconds": settings.cooldown_seconds,
         "account_max_concurrent": 0,
+        "min_request_interval_seconds": settings.min_request_interval_seconds,
     }
     public = store.runtime
     public["default_model"] = "mutated"
@@ -304,6 +305,17 @@ def test_legacy_settings_gain_unlimited_account_cap_without_resetting_secrets(st
     assert migrated.authenticate_api(settings.api_key) is not None
 
 
+def test_legacy_settings_gain_min_request_interval_without_resetting_other_runtime(store, settings):
+    original = json.loads(store.path.read_text(encoding="utf-8"))
+    original["runtime"].pop("min_request_interval_seconds")
+    store.path.write_text(json.dumps(original), encoding="utf-8")
+    migrated = SecurityStore(settings)
+    result = json.loads(store.path.read_text(encoding="utf-8"))
+    assert result["runtime"].pop("min_request_interval_seconds") == settings.min_request_interval_seconds
+    assert result == original
+    assert migrated.runtime["min_request_interval_seconds"] == settings.min_request_interval_seconds
+
+
 @pytest.mark.parametrize("patch", [
     None, [], {"unknown": 1}, {"admin_password": "forbidden"},
     {"default_model": ""}, {"default_model": "  "}, {"default_model": 12},
@@ -318,6 +330,10 @@ def test_legacy_settings_gain_unlimited_account_cap_without_resetting_secrets(st
     {"account_max_concurrent": True}, {"account_max_concurrent": -1},
     {"account_max_concurrent": 11}, {"account_max_concurrent": 1.5},
     {"account_max_concurrent": "2"}, {"account_max_concurrent": None},
+    {"min_request_interval_seconds": True}, {"min_request_interval_seconds": -0.1},
+    {"min_request_interval_seconds": 60.1}, {"min_request_interval_seconds": "3"},
+    {"min_request_interval_seconds": None}, {"min_request_interval_seconds": float("nan")},
+    {"min_request_interval_seconds": float("inf")},
     {"default_model": "valid-change", "timeout_seconds": 0},
 ])
 def test_runtime_validation_has_no_partial_effect(store, patch) -> None:
@@ -414,6 +430,7 @@ def test_concurrent_key_and_runtime_writes_do_not_lose_changes(store, settings) 
     assert reopened.runtime == {
         "default_model": "concurrent-model", "timeout_seconds": 7.5, "cooldown_seconds": 11,
         "account_max_concurrent": 0,
+        "min_request_interval_seconds": settings.min_request_interval_seconds,
     }
     assert not list(store.path.parent.glob(".settings-*.tmp"))
 

@@ -23,7 +23,7 @@ class Settings:
     request_timeout_seconds: float = 180.0
     cooldown_seconds: int = 60
     challenge_cooldown_seconds: int = 1800
-    min_request_interval_seconds: float = 1.5
+    min_request_interval_seconds: float = 3.0
     queue_wait_seconds: float = 60.0
     account_max_concurrent: int = 0
     default_model: str = DEFAULT_MODEL_ID
@@ -57,7 +57,7 @@ class Settings:
                 "DOUBAO_WORK_CHALLENGE_COOLDOWN_SECONDS", 1800
             ),
             min_request_interval_seconds=float(
-                os.getenv("DOUBAO_WORK_MIN_INTERVAL_SECONDS", "1.5")
+                os.getenv("DOUBAO_WORK_MIN_INTERVAL_SECONDS", "3.0")
             ),
             queue_wait_seconds=float(
                 os.getenv("DOUBAO_WORK_QUEUE_WAIT_SECONDS", "60")

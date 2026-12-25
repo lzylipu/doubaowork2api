@@ -27,7 +27,7 @@ from .accounts import AccountPool
 from .catalog import normalize_model
 from .config import Settings
 from .desktop import DesktopScanError, scan_desktop_account
-from .errors import AuthenticationError, GatewayError, ModelNotAllowedError
+from .errors import AuthenticationError, GatewayError, ModelNotAllowedError, UpstreamError
 from .logs import RequestLog
 from .models import ChatCompletionRequest, ChatMessage, ModelCard, ModelList
 from .security import SecurityStore
@@ -107,6 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request_timeout_seconds=runtime["timeout_seconds"],
         cooldown_seconds=runtime["cooldown_seconds"],
         account_max_concurrent=runtime["account_max_concurrent"],
+        min_request_interval_seconds=runtime["min_request_interval_seconds"],
     )
     pool = AccountPool(settings.accounts_dir, cooldown_seconds=settings.cooldown_seconds,
                        account_max_concurrent=settings.account_max_concurrent,
@@ -416,12 +417,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 await release()
         chat = chat.model_copy(update={"stream_options": {"include_usage": True}})
+        # Preflight before sending HTTP 200: the first service chunk only
+        # exists once upstream produced real content/reasoning/tool calls.
+        source_stream = service.stream(chat, **options)
+        try:
+            first_chunk = await anext(source_stream)
+        except StopAsyncIteration:
+            await source_stream.aclose()
+            await release()
+            raise UpstreamError("Doubao returned an empty response.", code="empty_response")
+        except BaseException:
+            await source_stream.aclose()
+            await release()
+            raise
+
+        async def preflighted_chunks():
+            try:
+                yield first_chunk
+                async for chunk in source_stream:
+                    yield chunk
+            finally:
+                await source_stream.aclose()
 
         async def response_events():
             sealed_items = {}
             try:
-                async with aclosing(service.stream(chat, **options)) as source:
-                    async with aclosing(chat_stream_to_responses(source, wire)) as events:
+                async with aclosing(preflighted_chunks()) as chunks:
+                    async with aclosing(chat_stream_to_responses(chunks, wire)) as events:
                         async for event in events:
                             # Converter events are complete SSE records. Seal reasoning
                             # only when final, preserving live delta timing and IDs.
@@ -560,6 +582,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "timeout_seconds": current.request_timeout_seconds,
             "cooldown_seconds": current.cooldown_seconds,
             "account_max_concurrent": current.account_max_concurrent,
+            "min_request_interval_seconds": current.min_request_interval_seconds,
             "listen": f"{current.host}:{current.port}", "auth": "admin_cookie",
             "runtime": {**security.runtime, "default_model": current.default_model},
         }
@@ -585,7 +608,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             current = replace(app.state.settings, default_model=normalize_model(runtime["default_model"]),
                               request_timeout_seconds=runtime["timeout_seconds"],
                               cooldown_seconds=runtime["cooldown_seconds"],
-                              account_max_concurrent=runtime["account_max_concurrent"])
+                              account_max_concurrent=runtime["account_max_concurrent"],
+                              min_request_interval_seconds=runtime["min_request_interval_seconds"])
             if not cap_only:
                 await transport.configure(current)
             pool.cooldown_seconds = current.cooldown_seconds

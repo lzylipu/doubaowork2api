@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 
 from .errors import UpstreamError
 
@@ -15,11 +16,15 @@ class UpstreamTextParser:
     Doubao Work sends the complete answer through ``STREAM_CHUNK`` patch
     entries with ``patch_object=111`` / ``patch_value.tts_content``.  The older
     ``CHUNK_DELTA`` and ``text_block`` channels can be incomplete slices of the
-    same answer.  When ``defer_fallback`` is enabled (the normal service path),
-    those secondary channels are buffered until either the authoritative
-    ``tts_content`` channel appears or the stream finishes, so a partial slice
-    is never streamed to the client as if it were the whole answer.
+    same answer.  When ``defer_fallback`` is enabled, secondary channels wait a
+    short grace window for the authoritative channel.  If it never appears,
+    buffered fallback is committed and subsequent slices stream incrementally
+    instead of being held until the whole response finishes.
     """
+
+    FALLBACK_GRACE_SECONDS = 1.5
+    FALLBACK_MIN_READY_CHARS = 8
+    FALLBACK_MIN_CHARS = 24
 
     def __init__(self, *, defer_fallback: bool = False):
         self.message = 'default'
@@ -38,6 +43,9 @@ class UpstreamTextParser:
         self._last_fallback_block = ''
         self.fallback_source = ''
         self._tts_seen = False
+        self._fallback_started_at: float | None = None
+        self._fallback_delta_emitted = ''
+        self._fallback_block_emitted = ''
 
     def _select(self, identity):
         if identity is not None and str(identity) != self.message:
@@ -57,34 +65,23 @@ class UpstreamTextParser:
             if self.content_mode == 'tts':
                 return
             if self.content_mode == 'fallback':
-                # Once fallback has been committed, keep streaming from the
-                # selected source without mixing duplicate channels.
-                if self.fallback_source and source != self.fallback_source:
-                    return
-                if source == 'delta':
-                    if text == self._last_fallback_delta:
-                        return
-                    self._last_fallback_delta = text
-                elif source == 'blocks':
-                    if text == self._last_fallback_block:
-                        return
-                    self._last_fallback_block = text
-                elif source == 'snapshot':
-                    self._fallback_snapshot = text
-                yield kind, text
+                yield from self._stream_committed_fallback(kind, text, source, append)
                 return
             if source == 'delta':
                 if text == self._last_fallback_delta:
                     return
                 self._last_fallback_delta = text
                 self._fallback_deltas.append(text)
+                self._note_fallback_buffer(text)
             elif source == 'blocks':
                 if text == self._last_fallback_block:
                     return
                 self._last_fallback_block = text
                 self._fallback_blocks.append(text)
+                self._note_fallback_buffer(text)
             elif source == 'snapshot':
                 self._fallback_snapshot = text
+                self._note_fallback_buffer(text)
             yield from ()
             return
         slot = (key, kind)
@@ -123,6 +120,62 @@ class UpstreamTextParser:
             self.emitted[slot] = previous + delta
             yield kind, delta
 
+    def _note_fallback_buffer(self, text: str) -> None:
+        if text.strip() and self._fallback_started_at is None:
+            self._fallback_started_at = time.monotonic()
+
+    def _stream_committed_fallback(self, kind, text, source, append):
+        """Stream incremental fallback after it has been committed.
+
+        Only one source is kept so overlapping text channels cannot duplicate
+        the answer.  Full snapshots emit only their newly appended suffix.
+        """
+        if not text:
+            return
+        if self.fallback_source and source != self.fallback_source:
+            return
+        if source == 'delta':
+            if text == self._last_fallback_delta:
+                return
+            self._last_fallback_delta = text
+            self._fallback_delta_emitted += text
+            yield kind, text
+        elif source == 'blocks':
+            if append:
+                if text == self._last_fallback_block:
+                    return
+                self._last_fallback_block = text
+                self._fallback_block_emitted += text
+                yield kind, text
+                return
+            previous = self._fallback_block_emitted
+            if text.startswith(previous):
+                delta = text[len(previous):]
+                self._fallback_block_emitted = text
+                if delta:
+                    yield kind, delta
+            elif previous.startswith(text):
+                return
+            else:
+                logger.warning(
+                    "Committed fallback block rewrote streamed text (message=%s, previous=%d chars, snapshot=%d chars); keeping streamed text.",
+                    self.message, len(previous), len(text),
+                )
+        elif source == 'snapshot':
+            previous = self._fallback_snapshot
+            if text.startswith(previous):
+                delta = text[len(previous):]
+                self._fallback_snapshot = text
+                if delta:
+                    yield kind, delta
+            elif previous.startswith(text):
+                return
+            else:
+                logger.warning(
+                    "Committed fallback snapshot diverged from streamed text (message=%s, previous=%d chars, snapshot=%d chars); keeping streamed text.",
+                    self.message, len(previous), len(text),
+                )
+
     def _reasoning_text(self, key, text):
         slot = (key, 'reasoning')
         previous = self.emitted.get(slot, '')
@@ -142,6 +195,10 @@ class UpstreamTextParser:
 
     def _tts_content(self, text):
         if not isinstance(text, str) or not text:
+            return
+        if self.content_mode == 'fallback':
+            # Fallback has already been streamed to the client; switching to
+            # tts_content now would repeat the answer.
             return
         self._tts_seen = True
         if self.content_mode != 'tts':
@@ -195,17 +252,19 @@ class UpstreamTextParser:
                 collected_content.append(value if isinstance(value, str) else '')
             else:
                 yield from self._text(key, kind, value, source, append)
-        if self.defer_fallback and collected_content:
+        if self.defer_fallback and collected_content and self.content_mode != 'fallback':
             value = ''.join(collected_content)
             if source == 'snapshot':
                 # FULL_MSG_NOTIFY carries a full answer snapshot. Keep it as a
                 # fallback candidate, separate from incremental block slices.
                 if value and self.content_mode != 'tts':
                     self._fallback_snapshot = value
+                    self._note_fallback_buffer(value)
             elif source == 'blocks' and value and self.content_mode != 'tts':
                 if value != self._last_fallback_block:
                     self._last_fallback_block = value
                     self._fallback_blocks.append(value)
+                    self._note_fallback_buffer(value)
 
     def feed(self, payload):
         from .protocol import extract_text_fragments
@@ -266,19 +325,45 @@ class UpstreamTextParser:
             # multi-channel stream; keep their existing immediate behavior.
             yield from extract_text_fragments(payload, reasoning_ids=self.reasoning_ids)
 
-    def _choose_fallback(self):
-        candidates = [
+    def _fallback_candidates(self):
+        return [
             ('snapshot', self._fallback_snapshot),
             ('delta', ''.join(self._fallback_deltas)),
-            ('block', ''.join(self._fallback_blocks)),
+            ('blocks', ''.join(self._fallback_blocks)),
             ('brief', self._fallback_brief),
         ]
-        source, text = max(
-            candidates,
+
+    def _best_fallback(self):
+        return max(
+            self._fallback_candidates(),
             key=lambda item: len(item[1].strip()) if isinstance(item[1], str) else 0,
         )
+
+    def _choose_fallback(self):
+        source, text = self._best_fallback()
         self.fallback_source = source
         return text
+
+    def poll_fallback(self, *, now: float | None = None):
+        """Commit and stream fallback once a short grace window or size is met."""
+        if self.content_mode != 'unknown':
+            return
+        _, text = self._best_fallback()
+        stripped = text.strip() if isinstance(text, str) else ''
+        if len(stripped) < self.FALLBACK_MIN_READY_CHARS:
+            return
+        current = time.monotonic() if now is None else now
+        if self._fallback_started_at is None:
+            self._fallback_started_at = current
+            return
+        elapsed = max(0.0, current - self._fallback_started_at)
+        boundary = any(character in stripped for character in '。！？!?\n')
+        if (
+            elapsed >= self.FALLBACK_GRACE_SECONDS
+            or len(stripped) >= self.FALLBACK_MIN_CHARS
+            or (boundary and len(stripped) >= self.FALLBACK_MIN_READY_CHARS)
+        ):
+            yield from self.flush_fallback()
 
     def has_content(self):
         """Whether any answer text was seen or queued, even if still buffered."""
@@ -311,6 +396,13 @@ class UpstreamTextParser:
         if not text or not text.strip():
             return
         self.content_mode = 'fallback'
+        self._fallback_started_at = None
+        if self.fallback_source == 'delta':
+            self._fallback_delta_emitted = text
+        elif self.fallback_source == 'blocks':
+            self._fallback_block_emitted = text
+        elif self.fallback_source == 'snapshot':
+            self._fallback_snapshot = text
         yield 'content', text
 
     def finish(self):

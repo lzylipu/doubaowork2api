@@ -265,6 +265,8 @@
               <form id="runtimeForm" class="form-stack">
                 <label class="field"><span>默认模型</span><select id="settingDefaultModel" required></select></label>
                 <label class="field"><span>请求超时（秒，大于 0）</span><input id="settingTimeout" type="number" min="0.1" step="any" required></label>
+                <label class="field"><span>请求最小间隔（秒，0～60）</span><input id="settingMinInterval" type="number" min="0" max="60" step="any" required></label>
+                <p class="muted">同一账号连续两次上游请求之间的最短等待时间，默认 3 秒；遇到限流或验证时可调到 3～5 秒，0 表示不等待（不建议）。无论间隔多少，同一账号同一时刻仍只向上游发送一个请求。</p>
                 <label class="field"><span>故障冷却（秒，0 表示不冷却）</span><input id="settingCooldown" type="number" min="0" step="any" required></label>
                 <label class="field"><span>账号级并发上限（在途请求数）</span><input id="settingAccountConcurrency" type="number" min="0" max="10" step="1" value="0" aria-describedby="accountConcurrencyHelp" required></label>
                 <p id="accountConcurrencyHelp" class="muted">0 = 不限（默认），后续请求排队等待；1～10 = 每个账号最多同时接收几个在途请求，超过直接返回繁忙。无论填多少，网关对同一账号同一时刻只向上游发送一个请求（稳定优先，不建议调高并发）；与每个 API Key 的并发限制分别生效。</p>

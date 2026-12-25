@@ -295,7 +295,7 @@ async def test_incomplete_web_identity_uses_web_app_id_in_payload(tmp_path):
     assert capture.payload["option"]["conversation_init_ext"]["model_item_key"]
 
 
-async def test_structured_stream_emits_role_before_visible_json(tmp_path):
+async def test_structured_stream_waits_for_content_before_role(tmp_path):
     class SlowJson:
         def __init__(self):
             self.gate = asyncio.Event()
@@ -312,9 +312,12 @@ async def test_structured_stream_emits_role_before_visible_json(tmp_path):
         response_format={"type": "json_object"},
     )
     stream = service.stream(request, key_id="key")
-    first = await asyncio.wait_for(anext(stream), timeout=1)
-    assert '"role":"assistant"' in first
+    first_chunk = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0.05)
+    assert not first_chunk.done(), "heartbeat/ACK must not commit a role chunk before content exists"
     transport.gate.set()
+    first = await asyncio.wait_for(first_chunk, timeout=1)
+    assert '"role":"assistant"' in first
     remaining = [chunk async for chunk in stream]
     assert any('\\"ok\\":true' in chunk for chunk in remaining)
 

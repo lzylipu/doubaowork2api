@@ -216,18 +216,28 @@ class ChatService:
         role_sent = False
         try:
             async for kind, text in converted:
+                if kind == "ready":
+                    # Upstream ACK/heartbeat is not user-visible data.  Do not
+                    # commit HTTP 200 or emit a role chunk until real content,
+                    # reasoning or a tool call exists: otherwise a following
+                    # 710020702/stream error becomes "200 + empty completion",
+                    # which agent clients treat as a successful empty answer.
+                    continue
+                if kind == "finish":
+                    finish_reason = text
+                    continue
+                if not text:
+                    continue
                 if not role_sent:
-                    # Emit the role chunk only once upstream produced data, so
-                    # pre-stream failures (no account, 710022004, 401) surface
-                    # as a real HTTP status instead of 200 + in-band error.
+                    # Emit the role chunk only together with the first visible
+                    # payload so pre-stream failures surface as a real HTTP
+                    # error status instead of 200 + in-band error.
                     role_sent = True
                     yield sse_data(chunk_payload(
                         request_id=request_id,
                         model=request.normalized_model,
                         role="assistant",
                     ))
-                if kind == "ready":
-                    continue
                 if kind == "tool_calls":
                     has_tools = True
                     visible_output.append(json.dumps([call["function"] for call in text], ensure_ascii=False))
@@ -236,9 +246,6 @@ class ChatService:
                         "tool_calls": [dict(call, index=index) for index, call in enumerate(text)]
                     }
                     yield sse_data(chunk)
-                    continue
-                if kind == "finish":
-                    finish_reason = text
                     continue
                 visible_output.append(text)
                 if kind == "reasoning":
@@ -252,11 +259,9 @@ class ChatService:
                     )
                 )
             if not role_sent:
-                yield sse_data(chunk_payload(
-                    request_id=request_id,
-                    model=request.normalized_model,
-                    role="assistant",
-                ))
+                raise UpstreamError(
+                    "Doubao returned an empty response.", code="empty_response"
+                )
             yield sse_data(
                 chunk_payload(
                     request_id=request_id,
@@ -716,6 +721,10 @@ class ChatService:
                             if event.get('_event') == 'SSE_REPLY_END' and event.get('end_type') in {1, 3, '1', '3'}:
                                 complete = True
                             for kind, text in parser.feed(event):
+                                if text:
+                                    emitted = True
+                                    yield kind, text
+                            for kind, text in parser.poll_fallback():
                                 if text:
                                     emitted = True
                                     yield kind, text
