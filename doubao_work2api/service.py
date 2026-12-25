@@ -630,14 +630,17 @@ class ChatService:
             for index, image in enumerate(images or [], 1)
         ]
         workspace = self._workspace(account)
+        web_profile = (account.client_profile or 'desktop') == 'web'
         payload = upstream_payload(
             request,
             model_key=request_model(request).upstream_key,
             workspace=workspace,
             device_name=account.device_name or socket.gethostname().upper(),
-            app_id=account.app_id or ("497858" if (account.client_profile or 'desktop') == 'web' else self.app_id),
+            app_id=account.app_id or ("497858" if web_profile else self.app_id),
             device_id=account.device_id,
             images=uploaded,
+            web_mode=web_profile,
+            fingerprint=account.cookies.get('s_v_web_id') or account.fingerprint or '',
         )
         if self.catalog is not None and account.id in self.catalog.bot_ids:
             payload['client_meta']['bot_id'] = self.catalog.bot_ids[account.id]

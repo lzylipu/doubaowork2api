@@ -290,8 +290,9 @@ async def test_incomplete_web_identity_uses_web_app_id_in_payload(tmp_path):
     pool.accounts[0].client_profile = "web"
     pool.accounts[0].app_id = ""
     await service.complete(ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}]))
-    task_param = capture.payload["option"]["general_task_param"]["agent_task_param"]
-    assert task_param["local_app_id"] == "497858"
+    # Web-session accounts use the browser-shaped payload: no work sandbox.
+    assert "general_task_param" not in capture.payload["option"]
+    assert capture.payload["option"]["conversation_init_ext"]["model_item_key"]
 
 
 async def test_structured_stream_emits_role_before_visible_json(tmp_path):

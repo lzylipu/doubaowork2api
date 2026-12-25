@@ -205,3 +205,32 @@ async def test_probe_does_not_retry_710020702_and_hold_account(tmp_path):
         await service.probe(request, account_id="one")
     assert transport.calls == 1
     assert pool.find("one").available
+
+
+def test_web_profile_payload_strips_work_sandbox_fields(tmp_path):
+    """Web-session accounts must send a browser-shaped chat payload."""
+    from doubao_work2api.protocol import upstream_payload
+
+    request = ChatCompletionRequest(
+        model="person-deepseek-v4-1-flash-261017",
+        messages=[{"role": "user", "content": "只回复 OK"}],
+        reasoning_effort="low",
+        max_completion_tokens=64,
+    )
+    payload = upstream_payload(
+        request, model_key="person-deepseek-v4-1-flash-261017",
+        workspace=tmp_path, device_name="LINUX", app_id="497858",
+        device_id="web-1", web_mode=True, fingerprint="fp-1",
+    )
+    assert "agent_mode" not in payload["option"]
+    assert "general_task_param" not in payload["option"]
+    assert "agent_task_param" not in payload["option"]["conversation_init_ext"]
+    assert "agent_mode" not in payload["option"]["aggregate_params"]
+    assert "general_task_param" not in payload["ext"]
+    assert "agent_mode" not in payload["ext"]
+    assert payload["option"]["need_deep_think"] == 1
+    assert payload["ext"]["use_deep_think"] == "1"
+    assert payload["ext"]["fp"] == "fp-1"
+    assert payload["option"]["conversation_init_ext"]["model_item_key"] == (
+        "person-deepseek-v4-1-flash-261017"
+    )

@@ -1,5 +1,16 @@
 # 版本说明
 
+## v1.2.2 · 2026-12-25
+
+- **修复网页会话账号仍携带桌面工作客户端任务参数，导致所有请求约 35 秒后报 `710020702`**：v1.1.0 把导入账号统一成网页身份
+  （`client_profile=web`、`app_id=497858`、浏览器 UA、网页查询参数），但请求体仍带桌面工作端的 `general_task_param` /
+  `agent_task_param`、Linux 沙箱工作区和 `agent_mode=1`。混合身份下上游工作沙箱初始化约 35 秒后失败，即使只是“只回复 OK”。
+- 网页画像账号现在发送浏览器形态请求体（与官方网页 `/chat/completion` 一致）：移除 `general_task_param`、`agent_task_param`、
+  沙箱工作区、`agent_mode` 等桌面工作模式字段；`need_deep_think` 按档位使用网页模式的 `1`（思考）/ `3`（深度），
+  保留 `model_config`、`conversation_init_ext`、`aggregate_params` 中的模型选择与 `reasoning_effort`，并携带 `ext.fp`。
+- 桌面画像账号仍保留原来的工作端请求体，避免影响旧桌面导入账号。
+- 新增 `tests/test_v1_2_0.py` 回归用例：网页画像请求体不得再包含任何工作沙箱/代理任务字段。
+
 ## v1.2.1 · 2026-12-25
 
 - **修复面板测试卡 116 秒后报 `710020702`、并把同时运行的 DSH 拖到超时**：无工具请求此前仍带

@@ -320,6 +320,8 @@ def upstream_payload(
     device_id: str,
     reasoning_effort: int | None = None,
     images: list[UploadedImage] | None = None,
+    web_mode: bool = False,
+    fingerprint: str = "",
 ) -> dict[str, Any]:
     request = validate_request(request)
     spec = request_model(request)
@@ -507,12 +509,40 @@ def upstream_payload(
     # Never let Doubao run its own work-agent loop.  The gateway is already the
     # agent (tools are bridged as text envelopes), and with a web-session
     # identity the upstream sandbox starts with a gateway-local Linux workspace
-    # that the server cannot mount: a tiny probe then stalls for ~60s and ends
-    # with STREAM_ERROR 710020702.  Plain chat must use the same normal answer
-    # path as tool turns and the official website.
+    # that the server cannot mount: a tiny probe then stalls and ends with
+    # STREAM_ERROR 710020702.
     payload["option"]["agent_mode"] = 0
     payload["option"]["aggregate_params"]["agent_mode"] = "0"
     payload["ext"]["agent_mode"] = "0"
+    if web_mode:
+        # `client_profile=web` must use a browser-shaped request.  Sending the
+        # desktop work client's general_task_param / agent_task_param / sandbox
+        # workspace with a web cookie makes the work backend stall (~35s) and
+        # fail with 710020702 even though the official website answers fine.
+        # Strip every work-task marker and use the official web field set.
+        payload["chat_ability"] = {}
+        option = payload["option"]
+        option.pop("agent_mode", None)
+        option.pop("general_task_param", None)
+        option.pop("support_lazy_fetch_stream", None)
+        option.pop("conversation_mode", None)
+        option.setdefault("action_bar_skill_id", 0)
+        init_ext = option.get("conversation_init_ext")
+        if isinstance(init_ext, dict):
+            init_ext.pop("agent_task_param", None)
+        aggregate = option.get("aggregate_params")
+        if isinstance(aggregate, dict):
+            aggregate.pop("agent_mode", None)
+        # Website modes: 1 = thinking, 3 = expert/deep.  The detailed numeric
+        # reasoning_effort stays in model_config for the work-model menu.
+        deep_think = 3 if resolved_effort >= 5 else 1
+        option["need_deep_think"] = deep_think
+        payload["ext"].pop("general_task_param", None)
+        payload["ext"].pop("agent_mode", None)
+        payload["ext"].pop("is_finish", None)
+        payload["ext"]["use_deep_think"] = str(deep_think)
+        if fingerprint:
+            payload["ext"]["fp"] = fingerprint
     image_count = sum(1 for message in request.messages if isinstance(message.content, list) for part in message.content if part.get("type") == "image_url")
     if image_count != len(images or []):
         raise RequestValidationError("Image inputs must be uploaded before building the upstream request.", code="images_not_prepared")
