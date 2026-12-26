@@ -396,7 +396,10 @@ async def test_qr_login_is_owner_scoped_and_saves_verified_official_context(tmp_
         saved = accounts.accounts[0]
         assert saved.cookies['sessionid'] == 'verified-session'
         assert saved.app_id == '582478' and saved.client_profile == 'desktop'
-        assert saved.web_id == '987654321' and saved.device_id.isdigit()
+        # QR login only refreshes the session cookie; it must not mint a fresh
+        # device/web identity (a minted id + valid cookie is the 710022004
+        # trigger). The trusted client identity is kept on the existing account.
+        assert saved.web_id == '' and saved.device_id == ''
         assert len(accounts.accounts) == 1
         again = await qr.poll(start['id'], 'owner-one')
         assert again['account_id'] == confirmed['account_id']

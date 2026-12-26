@@ -18,13 +18,15 @@ from urllib.parse import urlsplit, urljoin
 import httpx
 
 from .errors import UpstreamError
-from .transport import CHAT_AID, WEB_USER_AGENT, stable_device_id
+from .transport import CHAT_AID, WEB_USER_AGENT
 
-PASSPORT = 'https://accounts.doubao.com/passport/web/'
-QR_PARAMS = {'aid': '582478', 'language': 'zh', 'next': 'https://www.doubao.com/',
-             'is_from_ttaccountsdk': '1', 'passport_jssdk_version': '4.4.6',
-             'passport_jssdk_type': 'normal', 'sdk_version': '2.2.11-doubao.0',
-             'pkg_type': 'release_version', 'version_code': '20800', 'device_platform': 'desktop'}
+# Doubao's QR sign-in accepts only the Douyin app. The desktop aid 582478 is a
+# different surface that makes Douyin refuse to scan (or yields a cookie that
+# the chat surface rejects); the dsh-plugin-doubao prototype uses 497858 here.
+QR_AID = '497858'
+QR_NEXT = 'https://www.doubao.com'
+PASSPORT = 'https://www.doubao.com/passport/web/'
+QR_PARAMS = {'aid': QR_AID, 'next': QR_NEXT}
 
 
 def trusted_url(url: str) -> bool:
@@ -151,6 +153,11 @@ class QRLogin:
         session = QRSession(self.client_factory(), time.time()+180, owner)
         self.sessions[session_id] = session
         try:
+            # Warm up the web origin and passport csrf token before issuing the
+            # code; get_qrcode rejects requests without the csrf header (same
+            # two warm-up hops as dsh-plugin-doubao's login.js).
+            await self._get(session, 'https://www.doubao.com/chat/')
+            await self._get(session, f'https://www.doubao.com/passport/safe/csrf_token/?aid={QR_AID}')
             response = await self._json(session, PASSPORT + 'get_qrcode/', QR_PARAMS)
             data = response.get('data', {})
             if not isinstance(data, dict) or str(data.get('error_code', '0')) != '0' or not isinstance(data.get('token'), str) or not 0 < len(data['token']) <= 8192:
@@ -206,7 +213,7 @@ class QRLogin:
                 # No account is saved until a real identity and official web
                 # device context have been obtained from this isolated session.
                 identity = await self._json(session, 'https://www.doubao.com/passport/account/info/v2/',
-                    {'aid': '582478', 'real_aid': '582478', 'account_sdk_source': 'web', 'sdk_version': '2.2.5'})
+                    {'aid': QR_AID, 'real_aid': QR_AID, 'account_sdk_source': 'web', 'sdk_version': '2.2.5'})
                 user = identity.get('data', {})
                 if not isinstance(user, dict):
                     raise UpstreamError('未取得已登录账号身份，请重新扫码。', code='qr_identity_missing')
@@ -214,19 +221,22 @@ class QRLogin:
                 if not uid.isdigit() or int(uid) <= 0:
                     raise UpstreamError('未取得已登录账号身份，请重新扫码。', code='qr_identity_missing')
                 html, _ = await self._get(session, 'https://www.doubao.com/chat/')
-                context = web_context(html.decode('utf-8', 'replace'))
+                web_context(html.decode('utf-8', 'replace'))  # sanity: a real logged-in web context
                 cookies = {cookie.name: cookie.value for cookie in session.client.cookies.jar
                            if cookie.domain.lstrip('.') == 'doubao.com' or cookie.domain.endswith('.doubao.com')}
                 if not (cookies.get('sessionid') or cookies.get('sessionid_ss')):
                     raise UpstreamError('扫码已确认，但登录凭证尚未就绪，请重试。', code='qr_credentials_missing')
                 identity_id = uid + ':' + str(user.get('passport_enterprise_user_type') or '0')
                 account_id = 'doubao-' + hashlib.sha256(identity_id.encode()).hexdigest()[:24]
-                web_id = str(context.get('web_id') or '') or stable_device_id(identity_id + ':web')
+                # The QR code only yields the web session cookie. The device id
+                # and web id must remain the trusted desktop client values
+                # already stored for this account: a freshly minted id plus a
+                # valid cookie is the exact shape upstream rejects with
+                # 710022004. Omitting them makes accounts.upsert keep the
+                # existing identity; only the cookie and surface are updated.
                 account = await self.pool.upsert({'id': account_id,
                     'identity_id': identity_id, 'cookies': cookies,
-                    'device_id': stable_device_id(identity_id + ':device'), 'web_id': web_id,
                     'client_profile': 'desktop', 'app_id': CHAT_AID,
-                    'client_version': '', 'user_agent': '',
                     'name': str(user.get('name') or '扫码账号')[:128],
                     'fingerprint': cookies.get('s_v_web_id', '')})
                 session.account_id = account.id
