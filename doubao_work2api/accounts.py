@@ -51,10 +51,15 @@ class Account:
 
     @property
     def failure_type(self):
-        if self.verification_required or self.error_code in {'403','412','710022004'}:
-            # A challenge pauses the account for a cooldown instead of locking
-            # it until a human clicks something. Once the cooldown expires the
-            # next request probes upstream again (one request, not a burst).
+        if self.verification_required:
+            # A confirmed risk-control flag is sticky: stay parked until a human
+            # clears it (clear cooldown / re-import cookies / solve the captcha
+            # in the official client). Do not auto-probe on cooldown expiry —
+            # that was the "idle → probe → 710022004 → cooldown" loop.
+            return 'needs_verification'
+        if self.error_code in {'403','412','710022004'}:
+            # No explicit verification flag yet (defensive fallback): recover
+            # once the cooldown elapses so a transient hit can self-heal.
             if self.cooldown_until > 0 and self.cooldown_until <= time.time():
                 return ''
             return 'needs_verification'

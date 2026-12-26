@@ -47,9 +47,11 @@ from .image_upload import upload_image, ImageUploadError
 from .request_contract import enforce_contract, validate_tool_arguments, estimate_tokens, get_output_limit
 from .output_budget import OutputBudget
 
-# Short same-account backoff for 710022004 (risk-control verify). The official
-# desktop client resends immediately and usually gets a normal answer on the
-# next request, so give the account a few chances before parking it for 30 min.
+# Backoff schedule for a bare 710022004 (risk-control verify) resend. Only one
+# resend is allowed (see the `attempt >= 1` guard below): the first hit may be a
+# false positive, a second one confirms the flag and is surfaced as 429 /
+# needs_verification. The tuple's length also gates unrelated retry loops, so it
+# stays three slots on purpose.
 CHALLENGE_RETRY_DELAYS = (0.8, 1.5, 3.0)
 
 logger = logging.getLogger(__name__)
@@ -852,10 +854,12 @@ class ChatService:
                     if parser.has_content():
                         request._had_partial_output = True
                     # A parsed verify decision is authoritative: pause the
-                    # account immediately instead of resending the challenge 3
-                    # more times (which only extends the risk-control flag).
-                    # Only a bare 710022004 without a decision may be retried.
-                    if exc.from_decision or emitted or exc.code != '710022004' or attempt >= len(CHALLENGE_RETRY_DELAYS):
+                    # account immediately. A bare 710022004 (no decision) is the
+                    # only case that may be resold, and only once — the first hit
+                    # could be a false positive. A second 004 in the same turn
+                    # confirms the flag and surfaces a 429 / needs_verification
+                    # instead of hammering the risk-control endpoint further.
+                    if exc.from_decision or emitted or exc.code != '710022004' or attempt >= 1:
                         raise
                     # A retry is a NEW client message, never a replayed one:
                     # rotate local_conversation_id/local_message_id/unique_key/

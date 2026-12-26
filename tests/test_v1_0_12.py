@@ -139,11 +139,11 @@ async def test_challenge_cooldown_error_reports_real_remaining_time(tmp_path):
     request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
     with pytest.raises(UpstreamChallengeError) as first:
         await service.complete(request)
-    assert transport.calls == 4
+    assert transport.calls == 2
     assert 1790 <= first.value.retry_after <= 1800
     with pytest.raises(UpstreamChallengeError) as second:
         await service.complete(request)
-    assert transport.calls == 4
+    assert transport.calls == 2
     assert second.value.code == "710022004"
     assert 1790 <= second.value.retry_after <= 1800
     assert second.value.status_code == 429

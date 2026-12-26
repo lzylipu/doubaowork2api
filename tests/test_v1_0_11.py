@@ -87,7 +87,7 @@ async def test_exhausted_challenge_marks_cooldown_without_fanout(tmp_path):
     with pytest.raises(UpstreamChallengeError) as raised:
         await service.complete(request)
     assert raised.value.code == "710022004"
-    assert transport.calls == ["one"] * 4  # first attempt + 3 same-account retries
+    assert transport.calls == ["one"] * 2  # first attempt + one same-account retry
     one, two = pool.accounts
     assert one.failure_type == "needs_verification" and not one.available
     assert 1700 < one.cooldown_until - time.time() <= 1800
