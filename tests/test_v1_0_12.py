@@ -171,11 +171,16 @@ async def test_challenge_retry_reuses_payload_and_acknowledged_conversation(tmp_
     assert result["choices"][0]["message"]["content"] == "RECOVERED"
     assert transport.calls == 2
     first, second = transport.payloads
-    assert first["messages"][0]["local_message_id"] == second["messages"][0]["local_message_id"]
+    # The retry continues the acknowledged conversation with NEW per-message
+    # identifiers; reusing them is classified as replay by upstream.
+    assert first["messages"][0]["local_message_id"] != second["messages"][0]["local_message_id"]
+    assert first["client_meta"]["local_conversation_id"] != second["client_meta"]["local_conversation_id"]
+    assert first["option"]["unique_key"] != second["option"]["unique_key"]
     assert first["option"]["need_create_conversation"] is True
     assert second["option"]["need_create_conversation"] is False
     assert second["client_meta"]["conversation_id"] == "conv-1"
     assert second["client_meta"]["last_section_id"] == "section-1"
+    assert second["client_meta"]["local_conversation_id"].startswith("local_")
 
 
 async def test_same_conversation_is_serialized_then_reuses_native_session(tmp_path):

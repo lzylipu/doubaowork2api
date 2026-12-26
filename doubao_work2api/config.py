@@ -32,6 +32,7 @@ class Settings:
     runtime_version: str = "3.48.1"
     model_key: str = "person-deepseek-v4-1-flash-261017"
     admin_password: str = field(default="admin", repr=False)
+    proxy: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -40,6 +41,7 @@ class Settings:
             port=_env_int("DOUBAO_WORK_PORT", 18789),
             api_key=os.getenv("DOUBAO_WORK_API_KEY", "sk-local-change-me").strip(),
             admin_password=os.getenv("DOUBAO_WORK_ADMIN_PASSWORD", "admin"),
+            proxy=os.getenv("DOUBAO_WORK_PROXY", "").strip(),
             data_dir=Path(
                 os.getenv("DOUBAO_WORK_DATA_DIR", "data")
             ).expanduser().resolve(),

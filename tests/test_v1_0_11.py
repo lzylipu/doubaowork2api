@@ -12,7 +12,7 @@ from doubao_work2api import service as service_module
 from doubao_work2api.accounts import Account, AccountPool
 from doubao_work2api.app import _complete_import_document, create_app
 from doubao_work2api.config import Settings
-from doubao_work2api.errors import AccountBusyError, UpstreamChallengeError
+from doubao_work2api.errors import AccountBusyError, UpstreamChallengeError, UpstreamError
 from doubao_work2api.models import ChatCompletionRequest
 from doubao_work2api.service import ChatService
 from doubao_work2api.transport import (
@@ -230,14 +230,14 @@ async def test_new_cookie_does_not_reenable_manually_disabled_account(tmp_path):
     assert again.enabled is False
 
 
-def test_710010702_is_classified_as_challenge():
-    with pytest.raises(UpstreamChallengeError) as raised:
+def test_710010702_is_runtime_unavailable_not_account_challenge():
+    with pytest.raises(UpstreamError) as raised:
         classify_body_error({"error_code": 710010702})
     assert raised.value.code == "710010702"
     account = Account(id="one", cookies={}, device_id="d", web_id="w")
     account.error_code = "710010702"
     account.cooldown_until = time.time() + 60
-    assert account.failure_type == "needs_verification"
+    assert account.failure_type == ""
 
 
 def test_transport_always_uses_canonical_work_query(tmp_path):

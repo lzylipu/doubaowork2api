@@ -82,14 +82,40 @@ class UpstreamRateLimitError(GatewayError):
 
 
 class UpstreamChallengeError(GatewayError):
-    # 710022004 is a transient risk-control verify decision: the official
-    # desktop client simply resends and the next request usually passes.
-    # Report it as retryable (429) instead of a permanent-looking 403.
+    # The upstream may wrap a risk-control verify decision in 710022004, a
+    # 403/412, or even a generic STREAM_ERROR code such as 710020702. The
+    # authoritative signal is extra.decision (type="verify"), not the outer
+    # code, so this error also carries the scene/log id for diagnostics.
     status_code = 429
     error_type = "rate_limit_error"
     code = "upstream_challenge"
     retry_after = 15
 
+    def __init__(self, message: str, *, code: str | None = None,
+                 retry_after: int | None = None,
+                 verify_scene: str = "", decision_from: str = "",
+                 log_id: str = "") -> None:
+        super().__init__(message, code=code, retry_after=retry_after)
+        self.verify_scene = verify_scene
+        self.decision_from = decision_from
+        self.log_id = log_id
+
 
 class UpstreamError(GatewayError):
-    pass
+    def __init__(self, message: str, *, code: str | None = None,
+                 retry_after: int | None = None,
+                 upstream_message: str = "", is_replay: bool = False,
+                 is_retryable: bool | None = None,
+                 log_id: str = "") -> None:
+        super().__init__(message, code=code, retry_after=retry_after)
+        self.upstream_message = upstream_message
+        self.is_replay = is_replay
+        self.is_retryable = is_retryable
+        self.log_id = log_id
+
+
+class UpstreamReplayError(UpstreamError):
+    """Upstream rejected a request as a replay of an existing local id."""
+    status_code = 502
+    error_type = "upstream_error"
+    code = "upstream_replay"

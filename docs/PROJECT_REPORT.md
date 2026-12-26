@@ -7,12 +7,12 @@
 
 ## 一、当前状态
 
-- **版本**：v1.4.0，Python 3.10+，FastAPI + httpx，默认监听 `127.0.0.1:18789`。
+- **版本**：v1.4.1（本文主体记录 v1.4.0 的调研与重构，v1.4.1 回归修复见第十节），Python 3.10+，FastAPI + httpx，默认监听 `127.0.0.1:18789`。
 - **定位**：自部署的豆包工作模型 → OpenAI 兼容网关，提供 Chat Completions、Responses、账号池、
   多 API Key、Web 管理面板、官方额度/签到和请求日志。
 - **实际使用反馈**：v1.4.0 更新后轻量使用基本正常；此前 v1.3.x 面板测试稳定报 `710020702`、
   长任务断流和长时间不吐字的问题不再复现。长期稳定性仍以实际使用和日志观测为准。
-- **本地验证**：全量测试 `712 passed, 1 skipped`，`compileall`、`node --check doubao_work2api/web/app.js`、
+- **本地验证**：v1.4.0 时全量测试 `712 passed, 1 skipped`；v1.4.1 全量测试 `719 passed, 1 skipped`（均不连接真实账号上游）。`node --check doubao_work2api/web/app.js`、
   `node tests/test_web.js` 和 `git diff --check` 全部通过。自动测试不连接真实账号上游。
 - **重要边界**：v1.4.0 的协议来自公开项目源码、真实客户端抓包和本仓库回归测试，不是官方文档或官方合作接口。
   上游字段或风控策略变化时仍可能需要更新默认客户端版本或请求参数。
@@ -234,3 +234,16 @@ docker compose up -d
 
 相关文档：[账号与导入](ACCOUNTS.md)、[API 与配置](API.md)、[接入智能体](INTEGRATION.md)、
 [部署与备份](DEPLOYMENT.md)、[Windows 抓取](CAPTURE.md)、[协议字段对照](PROTOCOL.md)、[版本说明](../CHANGELOG.md)。
+
+## 十、v1.4.1 后续修复（2026-12）
+
+v1.4.0 上线约一天后（2026-12-26 10 点左右）再次出现持续 `710020702`。复核公开实现与本仓库代码后确认，
+v1.4.0 在重试时复用了同一组 `local_conversation_id`/`local_message_id`/`unique_key`/`block_id`，并把
+`local_conversation_id` 误写成纯 16 位数字（真实抓包带 `local_` 前缀）；上游会把相同 ID 的再次发送判为重放
+（`710020702`，`extra.is_replay=true`）。同时，风控验证决策 `extra.decision` 可能包在 `710020702` 等任意外层码里，
+v1.4.0 只按外层 `710022004` 判断，且验证状态与派生/桌面身份来源没有持久化区分，面板探活还会绕过冷却直接打上游。
+
+v1.4.1 已针对上述确定性缺陷做回归修复：所有重试/续接轮换全套请求 ID、按 `extra.decision` 判定验证并持久化、
+`identity_source` 区分桌面端抓取与派生设备号、Cookie 轮换加密写回、新增 `DOUBAO_WORK_PROXY`、冷却期测试不发请求、
+`710010702` 不再误标验证、保留脱敏后的上游错误信息。完整根因、改动文件、用户升级恢复步骤与引用来源见
+[docs/V1.4.1_REGRESSION_REPORT.md](V1.4.1_REGRESSION_REPORT.md)。

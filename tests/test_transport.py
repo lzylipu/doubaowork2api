@@ -51,11 +51,15 @@ def test_classify_body_error_ignores_success_codes() -> None:
 
 
 @pytest.mark.parametrize(('code', 'error'), [(710022004, UpstreamChallengeError), (710022002, UpstreamRateLimitError), (710012001, UpstreamAuthError), (710022005, UpstreamRateLimitError), (999999, UpstreamError)])
-def test_stream_error_codes_are_classified_without_leaking_metadata(code, error):
+def test_stream_error_codes_keep_safe_diagnostic_message_without_secrets(code, error):
     with pytest.raises(error) as raised:
-        classify_body_error({'_event': 'STREAM_ERROR', 'error_code': code, 'code': 0, 'error_msg': 'private upstream metadata'})
+        classify_body_error({'_event': 'STREAM_ERROR', 'error_code': code, 'code': 0,
+                             'error_msg': '当前对话人数过多 sessionid=secret-value ' + 'x' * 500})
     assert raised.value.code == str(code)
-    assert 'private' not in str(raised.value)
+    text = str(raised.value)
+    assert '当前对话人数过多' in text
+    assert 'sessionid=secret-value' not in text
+    assert len(text) < 400
 
 
 def test_stream_error_without_code_is_not_silently_successful():
@@ -196,8 +200,11 @@ async def test_accounts_keep_independent_cookie_jars_and_response_cookies(monkey
         assert two_cookie not in requests[2].headers["cookie"]
         assert f"server_cookie={two_cookie}" in requests[3].headers["cookie"]
         assert one_cookie not in requests[3].headers["cookie"]
-        assert one.cookies == {"sessionid": "fake-one"}
-        assert two.cookies == {"sessionid": "fake-two"}
+        assert one.cookies["sessionid"] == "fake-one"
+        assert two.cookies["sessionid"] == "fake-two"
+        assert one.cookies["server_cookie"] == requests[2].headers["x-flow-trace"]
+        assert two.cookies["server_cookie"] == requests[3].headers["x-flow-trace"]
+        assert one_cookie != two_cookie
     finally:
         await transport.close()
     assert all(client.is_closed for client in clients)
@@ -290,7 +297,7 @@ async def test_credential_revision_replaces_only_affected_client(monkeypatch) ->
         assert len(clients) == 3
         assert clients[0].is_closed
         assert not clients[1].is_closed
-        assert requests[-1].headers["cookie"] == "sessionid=fake-updated"
+        assert "sessionid=fake-updated" in requests[-1].headers["cookie"]
         await consume(transport, two)
         assert len(clients) == 3
         assert await transport._client_for(replace(one)) is clients[2]

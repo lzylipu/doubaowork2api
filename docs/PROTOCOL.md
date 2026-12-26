@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md) · [项目复盘与成果文档](PROJECT_REPORT.md)
 
-本文记录 v1.4.0 为什么改请求形状、参考了哪些公开项目、保留和删除了什么，以及哪些部分还没有真机验证。
+本文记录 v1.4.0/v1.4.1 为什么改请求形状、参考了哪些公开项目、保留和删除了什么，以及哪些部分还没有真机验证。v1.4.1 的 710020702 回归根因与恢复步骤见 [V1.4.1_REGRESSION_REPORT.md](V1.4.1_REGRESSION_REPORT.md)。
 目标不是“再猜一个字段”，而是让账号、查询参数、请求体和流式处理使用**同一个自洽的桌面工作身份**。
 
 ## 一、v1.3.x 面板测试 710020702 的根因
@@ -38,7 +38,7 @@ v1.3.x 的账号归一化把所有入口（包括 Windows 抓取包和离线扫�
 > 其余三个独立项目（yyydsz、Nu0vo、LAVARONG 真实抓包）互相一致地使用
 > `agent_mode=1 / conversation_mode=2 / mode_id=3 / need_deep_think=10001 / use_deep_think=10001`，v1.4.0 采用这套。
 
-## 三、v1.4.0 的唯一请求形态
+## 三、v1.4.0 / v1.4.1 的唯一请求形态
 
 ### 3.1 请求体（`/chat/completion`）
 
@@ -49,8 +49,12 @@ v1.3.x 的账号归一化把所有入口（包括 Windows 抓取包和离线扫�
   `reasoning_effort` 在 init_ext/aggregate 为字符串、model_config 为官方整数（`3/4/5/6/7`）。
 - 不携带 `general_task_param`、`agent_task_param`、`task_input_json` 或本地 workspace；
   工具调用仍由网关的文本工具桥接完成，豆包内部沙箱不执行任务。
-- 新会话带 16 位数字 `local_conversation_id` 与 UUID v1 形态的 `local_message_id`/`unique_key`；
-  续接会话带真实 `conversation_id`/`last_section_id` 且 `sub_conv_firstmet_type="0"`。
+- 每次发送都带新的 `local_<16 位数字>` 形态 `local_conversation_id`（真实桌面抓包前缀，v1.4.1 修正）
+  与 UUID v1 形态的 `local_message_id`/`unique_key`；续接会话带真实 `conversation_id`/`last_section_id`、
+  `need_create_conversation=false` 且 `sub_conv_firstmet_type="0"`，但仍使用新的 `local_conversation_id`。
+- **任何重试都轮换全部请求 ID**（`local_conversation_id`、`local_message_id`、`unique_key`、`block_id`、
+  `create_time_ms`）。相同 `local_conversation_id` 再次发送会被上游判为重放（`710020702`，
+  `extra.is_replay=true`），因此 v1.4.0 复用 `fresh_payload` 的重试是确定性失败的；v1.4.1 已修复。
 - 其他字段与真实客户端抓包一致：`queue_client_state`、`local_permissions`、
   `sse_recv_event_options.support_chunk_delta=true`、`support_lazy_fetch_stream=true`、`is_old_user=true`。
 
@@ -66,7 +70,10 @@ v1.3.x 的账号归一化把所有入口（包括 Windows 抓取包和离线扫�
   删除了 `x-request-id`、`x-lgw-req-sdk-type`、`x-net-sdk-domain-dispatch`、
   `x-ttnet-bypass-decompression`、`Origin` 等真实客户端不存在的额外头。
 - 对话 UA 固定为 `SamanthaDoubaoWork/<版本>`；普通 Chrome UA 只用于登录页面，不进入对话请求。
-- Cookie 仍由逐账号 `httpx.AsyncClient` 的 cookie jar 注入，以便保留上游 `Set-Cookie` 轮换并避免账号间串 Cookie。
+- Cookie 仍由逐账号 `httpx.AsyncClient` 的 cookie jar 注入，并在每次流结束后把 `Set-Cookie` 轮换合并回
+  `account.cookies` 加密落盘（v1.4.1），避免“只在内存保留、重启/重建就丢”；显式导入/更新 Cookie 会重建客户端，
+  上游响应轮换本身不重建连接池。
+- 支持 `DOUBAO_WORK_PROXY` 让聊天、图片 API 与对象存储上传统一出口，降低云主机出口与账号原使用网络不一致的风险。
 
 ### 3.3 流式与长连接
 
@@ -86,8 +93,14 @@ v1.3.x 的账号归一化把所有入口（包括 Windows 抓取包和离线扫�
   `device_id` 和缺失的 `web_id` 用账号身份确定性生成 16 位数字，跨重启稳定。
 - 旧 v1.3.x 已落盘的网页归一化账号：无需重新导入。传输层会忽略其 `profile=web`、`app_id=497858`、
   `pc_version=3.x` 与浏览器 UA，按账号 ID 重用同一个稳定桌面设备号，并直接发送工作模式请求。
-- 面板“测试账号”不再刷新官网上下文覆盖身份；`710020702` 在无可见输出时允许一次 fresh 重试（包括探活），
-  不冷却账号。`710022004` 仍进入官方验证冷却，不自动绕过。
+- 面板“测试账号”不再刷新官网上下文覆盖身份；账号新增 `identity_source`（`captured` 桌面端抓取 /
+  `derived` 稳定派生设备号），面板直接展示，方便判断是否处于“网页 Cookie + 派生桌面设备号”的高风险形态。
+- 错误判定以 `extra.decision` 为准：先于外层错误码识别 `type/kind=verify`、`from=shark_admin`、
+  `verify_scene/scene`、`subtype`、`log_id`；无论包在 `710022004`、`710020702` 还是其它码/HTTP 状态中，
+  都按账号人工验证处理并写入持久化 `verification_required`。`710010702` 是任务运行时不可用，不再标成验证。
+- 普通 `710020702`（没有 verify 决策且不是 replay）在无可见输出时轮换 ID 后新会话重试一次，不冷却账号；
+  `extra.is_replay=true` 归为 `upstream_replay` 并用全新 ID 重试一次；验证冷却期内面板测试不发送上游请求。
+- `STREAM_ERROR` 不再一律吞成固定文案：保留截断且脱敏后的上游 `error_msg`、`is_replay`、`is_retryable`、`log_id`。
 
 ## 四、保留 / 删除 / 暂不做
 
@@ -104,7 +117,9 @@ v1.3.x 的账号归一化把所有入口（包括 Windows 抓取包和离线扫�
 
 ## 五、验证边界
 
-- 云主机内没有可用的真实豆包账号，v1.4.0 的协议字段来自上述公开项目的实测资料与真实客户端抓包，
-  并通过了本仓库 700+ 条单元/集成测试（含新协议、旧账号自动修复、面板探活重试、心跳续期与预检 `: ping`）。
-- 真正的上游验收仍需要在用户电脑/运行实例上用真实账号更新镜像后点击一次「测试账号」并观察流式输出。
-  如果仍报 `710020702`，请记录完整响应体中的 `error_msg`、耗时以及是否发生在首字之前，再据此定位，不再盲目加字段。
+- 云主机内没有可用的真实豆包账号，v1.4.0/v1.4.1 的协议字段来自公开项目实测资料与真实客户端抓包，
+  并通过本仓库 700+ 条单元/集成测试（含新协议、旧账号自动修复、重放 ID 轮换、verify 决策解析、
+  账号验证持久化/冷却保护、Cookie 轮换落盘、心跳续期与预检 `: ping`）。
+- 真正的上游验收仍需要在运行实例上用真实账号更新镜像后点击一次「测试账号」并观察流式输出。
+  v1.4.1 起若仍报错，面板「最近错误」会保留上游 `error_msg` / `verify_scene` / `log_id` / replay 标记；
+  请按 [V1.4.1_REGRESSION_REPORT.md](V1.4.1_REGRESSION_REPORT.md) 第四节完成同一身份验证/重新抓取桌面端 Cookie 后复测。

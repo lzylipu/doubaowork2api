@@ -119,7 +119,11 @@ async def complete_import_document(
         or account.app_id == "497858"
         or raw_version.startswith("3.")
     )
-    captured_desktop = is_desktop_pc_version(raw_version) or "SamanthaDoubao" in raw_ua
+    captured_desktop = (not was_web_normalized) and (
+        is_desktop_pc_version(raw_version)
+        or "SamanthaDoubao" in raw_ua
+        or bool(str(account.device_id or "").strip())
+    )
     seed = identity_id or account.id or account.web_id or "doubao-account"
     device_id = str(account.device_id or "").strip()
     if not device_id or (was_web_normalized and not captured_desktop):
@@ -138,6 +142,7 @@ async def complete_import_document(
         "client_version": client_version,
         "user_agent": user_agent,
         "fingerprint": fingerprint,
+        "identity_source": "captured" if captured_desktop else "derived",
     })
     if isinstance(merged.get("account"), dict):
         merged["account"] = target

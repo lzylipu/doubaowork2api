@@ -88,8 +88,9 @@ def test_canonical_payload_five_tuple_and_no_sandbox():
     assert "general_task_param" not in payload
     assert "chat_ability" not in payload and "fp" not in ext
     # New-session meta uses 16-digit local id and UUID v1 message ids.
-    assert payload["client_meta"]["local_conversation_id"].isdigit()
-    assert len(payload["client_meta"]["local_conversation_id"]) == 16
+    local_id = payload["client_meta"]["local_conversation_id"]
+    assert local_id.startswith("local_")
+    assert local_id[6:].isdigit() and len(local_id[6:]) == 16
     message = payload["messages"][0]
     assert message["local_message_id"].split("-")[2].startswith("1")
     assert option["need_create_conversation"] is True
@@ -102,7 +103,8 @@ def test_continuation_payload_uses_existing_conversation():
     payload = upstream_payload(request, model_key=MODEL_KEY)
     meta, option, ext = payload["client_meta"], payload["option"], payload["ext"]
     assert meta["conversation_id"] == "745000000000000123"
-    assert meta["local_conversation_id"] == ""
+    local_id = meta["local_conversation_id"]
+    assert local_id.startswith("local_") and local_id[6:].isdigit()
     assert option["need_create_conversation"] is False
     assert ext["sub_conv_firstmet_type"] == "0"
     assert option["agent_mode"] == 1 and option["conversation_mode"] == 2

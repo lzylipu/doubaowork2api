@@ -164,8 +164,12 @@ async def _upload_image_unlocked(
         "ServiceId": service_id, "FileSize": str(len(image.data)),
         "FileExtension": extension, "s": uuid.uuid4().hex[:12], "device_platform": "web",
     }
+    storage_options: dict[str, Any] = {"timeout": 30, "follow_redirects": False}
+    proxy = getattr(transport.settings, "proxy", "")
+    if proxy:
+        storage_options["proxy"] = proxy
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as storage:
+        async with httpx.AsyncClient(**storage_options) as storage:
             response = await storage.get(imagex_base + "/?" + imagex_query(params), headers=sign_imagex_request("GET", params, credentials))
             applied = _upload_result(response, "upload preparation")
             try:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import time
 import uuid
 import weakref
@@ -37,6 +38,7 @@ from .protocol import (
     upstream_payload,
     validate_request,
     resolve_reasoning_effort,
+    rotate_payload_ids,
 )
 from .transport import DirectTransport
 from .tool_bridge import ToolEnvelopeStreamGate, parse_tool_response, unstreamed_remainder
@@ -49,6 +51,8 @@ from .output_budget import OutputBudget
 # desktop client resends immediately and usually gets a normal answer on the
 # next request, so give the account a few chances before parking it for 30 min.
 CHALLENGE_RETRY_DELAYS = (0.8, 1.5, 3.0)
+
+logger = logging.getLogger(__name__)
 
 
 class ChatService:
@@ -65,6 +69,7 @@ class ChatService:
     ) -> None:
         self.pool = pool
         self.transport = transport
+        self.transport.on_cookies_rotated = self._persist_cookie_rotation
         self.model_key = model_key
         self.app_id = app_id
         self.workspace_root = workspace_root
@@ -83,6 +88,12 @@ class ChatService:
         # this, two overlapping turns both see no reusable native session and
         # create two upstream conversations.
         self._conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    async def _persist_cookie_rotation(self, account: Account) -> None:
+        try:
+            await self.pool.persist_account(account)
+        except Exception:
+            logger.warning("Could not save rotated cookies for account %s", account.id, exc_info=True)
 
     def _native_reuse_allowed(self, model: str) -> bool:
         expires = self._native_reuse_blocked_until.get(model, 0.0)
@@ -111,6 +122,22 @@ class ChatService:
         request = self.prepare(request)
         request._probe_mode = True
         target = self.pool.find(account_id)
+        if (
+            target is not None
+            and target.enabled
+            and target.failure_type == 'needs_verification'
+            and target.cooldown_until > time.time()
+        ):
+            wait = max(1, int(target.cooldown_until - time.time() + 0.999))
+            raise UpstreamChallengeError(
+                f"账号仍在人工验证冷却中（剩余约 {wait} 秒），本次测试未发送请求。"
+                "请先在网关所用同一身份的官方客户端完成验证并更新 Cookie，"
+                "或等待冷却结束后再测试。",
+                code=target.error_code or "upstream_challenge",
+                retry_after=wait,
+            )
+        # Once the cooldown has elapsed (or the operator explicitly cleared
+        # it), a manual probe is allowed as the single recovery attempt.
         recovery = bool(target and target.enabled and target.failure_type == 'needs_verification')
         if recovery:
             request._verification_probe_id = account_id
@@ -618,7 +645,7 @@ class ChatService:
                     'invalid_upstream_snapshot', 'invalid_upstream_metadata',
                     'upstream_frame_too_large', 'stream_error',
                     'upstream_stream_error', 'network_error',
-                    '710020702',
+                    '710020702', 'upstream_replay',
                 }
                 seconds = 0 if code in transient or isinstance(exc, OSError) else min(5, self.pool.cooldown_seconds)
                 self.pool.mark_cooldown(account, str(exc), error_code=code, seconds=seconds)
@@ -717,10 +744,13 @@ class ChatService:
         if entry:
             from .protocol import render_prompt
             tail = request.messages[entry['count']:]
-            payload['client_meta'].update(conversation_id=entry['conversation_id'], last_section_id=entry['section_id'])
-            payload['option']['need_create_conversation'] = False
             payload['messages'][0]['content_block'][0]['content']['text_block']['text'] = render_prompt(tail)
-            payload['client_meta']['local_conversation_id'] = ''
+            rotate_payload_ids(
+                payload,
+                conversation_id=entry['conversation_id'],
+                section_id=entry['section_id'],
+                continue_conversation=True,
+            )
         complete = False
         emitted = False
         drop_reserved_branch = False
@@ -820,18 +850,28 @@ class ChatService:
                         request._had_partial_output = True
                     if emitted or exc.code != '710022004' or attempt >= len(CHALLENGE_RETRY_DELAYS):
                         raise
+                    # A retry is a NEW client message, never a replayed one:
+                    # rotate local_conversation_id/local_message_id/unique_key/
+                    # block_id even when continuing an acknowledged chat.
                     if conversation_id and not entry:
-                        # Do not mutate the object already handed to Transport:
-                        # it represents the sent attempt. Build the retry from
-                        # an identical copy and continue the acknowledged chat.
                         payload = copy.deepcopy(payload)
-                        payload['client_meta'].update(
+                        rotate_payload_ids(
+                            payload,
                             conversation_id=conversation_id,
-                            last_section_id=section_id,
-                            local_conversation_id='',
+                            section_id=section_id,
+                            continue_conversation=True,
                         )
-                        payload['option']['need_create_conversation'] = False
-                        payload['ext']['sub_conv_firstmet_type'] = '0'
+                    else:
+                        if entry:
+                            drop_reserved_branch = True
+                            self._suspend_native_reuse(request.normalized_model)
+                            self.native_sessions.release(
+                                affinity_key, invalidate=True, conversation_id=reserved_branch,
+                            )
+                            reserved = False
+                            entry = None
+                            request._native_reused = False
+                        payload = rotate_payload_ids(copy.deepcopy(fresh_payload))
                     continue
                 except UpstreamError as exc:
                     # Preserve any buffered answer text before deciding whether
@@ -843,7 +883,7 @@ class ChatService:
                     if parser.has_content():
                         request._had_partial_output = True
                     retryable = (
-                        exc.code == '710020702'
+                        exc.code in {'710020702', 'upstream_replay'}
                         and not emitted
                         and not parser.has_content()
                         and not request._had_partial_output
@@ -864,7 +904,11 @@ class ChatService:
                         reserved = False
                         entry = None
                         request._native_reused = False
-                    payload = copy.deepcopy(fresh_payload)
+                    # v1.4.0 retried with a byte-identical fresh_payload: same
+                    # local_conversation_id, local_message_id, unique_key and
+                    # block_id. Upstream treats that as a replay (710020702 /
+                    # extra.is_replay), so the retry could never recover.
+                    payload = rotate_payload_ids(copy.deepcopy(fresh_payload))
                     continue
                 except Exception:
                     for kind, text in parser.flush_fallback():

@@ -42,6 +42,8 @@ class Account:
     client_version: str = ''
     fingerprint: str = ''
     user_agent: str = ''
+    identity_source: str = 'derived'  # captured | derived
+    verification_required: bool = False
 
     @property
     def available(self) -> bool:
@@ -49,7 +51,7 @@ class Account:
 
     @property
     def failure_type(self):
-        if self.error_code in {'403','412','710022004','710010702'}:
+        if self.verification_required or self.error_code in {'403','412','710022004'}:
             # A challenge pauses the account for a cooldown instead of locking
             # it until a human clicks something. Once the cooldown expires the
             # next request probes upstream again (one request, not a burst).
@@ -74,6 +76,7 @@ class Account:
         self.last_error = ""
         self.error_code = ""
         self.last_error_at = 0.0
+        self.verification_required = False
 
     def public_dict(self) -> dict[str, Any]:
         remaining = max(0, int(self.cooldown_until - time.time()))
@@ -102,6 +105,8 @@ class Account:
             "last_error_at": self.last_error_at,
             "device_id": self.device_id[:6] + "..." if self.device_id else "",
             "web_id": self.web_id[:6] + "..." if self.web_id else "",
+            "identity_source": self.identity_source,
+            "verification_required": self.verification_required,
             "in_flight": self.in_flight,
         }
 
@@ -120,6 +125,8 @@ class Account:
             "error_code": self.error_code,
             "last_error_at": self.last_error_at,
             "cookies": dict(self.cookies),
+            "verification_required": self.verification_required,
+            "identity_source": self.identity_source,
             **{key: getattr(self, key) for key in ('identity_id', 'app_id', 'client_profile', 'client_version', 'fingerprint', 'user_agent')},
         }
 
@@ -242,6 +249,17 @@ def parse_account_document(document: Any) -> Account:
         last_error_at=float(document.get("last_error_at") or 0),
         **{key: str(document.get(key) or ('desktop' if key == 'client_profile' else ''))[:512]
            for key in ('identity_id', 'app_id', 'client_profile', 'client_version', 'fingerprint', 'user_agent')},
+        identity_source=(
+            str(document.get('identity_source') or '').strip().lower()
+            if str(document.get('identity_source') or '').strip().lower() in {'captured', 'derived'}
+            else (
+                'captured'
+                if str(document.get('client_version') or '').startswith('2.')
+                or 'SamanthaDoubao' in str(document.get('user_agent') or '')
+                else 'derived'
+            )
+        ),
+        verification_required=_as_bool(document.get('verification_required'), False),
     )
 
 
@@ -403,7 +421,18 @@ class AccountPool:
             self.challenge_cooldown_seconds if seconds is None else seconds,
             reason, error_code,
         )
+        candidate.verification_required = True
         self._persist_update(account, candidate)
+
+    async def persist_account(self, account: Account) -> None:
+        """Persist metadata/cookie changes already applied to a live account."""
+        async with self._lock:
+            current = self.find(account.id)
+            if current is None:
+                return
+            candidate = replace(account)
+            candidate.source_path = current.source_path or self._account_path(account.id)
+            self._write(candidate)
 
     async def update_context(self, account_id: str, updates: dict[str, Any]) -> Account:
         """Refresh official web-session fields (web_id/app_id/version) in place.
@@ -472,6 +501,10 @@ class AccountPool:
             for name in ("name", "remark", "group", "enabled", "device_name", 'identity_id', 'app_id', 'client_profile', 'client_version', 'fingerprint', 'user_agent'):
                 if name in document:
                     setattr(candidate, name, getattr(incoming, name))
+            if 'identity_source' in document:
+                candidate.identity_source = incoming.identity_source
+            elif existing.identity_source == 'captured':
+                candidate.identity_source = 'captured'
             # A fresh cookie is the user's explicit action after a session
             # expired (the account was auto-disabled on 401/710012001).
             # Re-enable it unless the document explicitly says otherwise or an

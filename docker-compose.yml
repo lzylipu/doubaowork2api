@@ -9,6 +9,8 @@ services:
       DOUBAO_WORK_API_KEY: "${DOUBAO_WORK_API_KEY:-sk-local-change-me}"
       DOUBAO_WORK_ADMIN_PASSWORD: "${DOUBAO_WORK_ADMIN_PASSWORD:-admin}"
       DOUBAO_WORK_COOLDOWN_SECONDS: "60"
+      # 可选：与官方客户端同出口的 HTTP/SOCKS 代理（如 http://127.0.0.1:7890）
+      DOUBAO_WORK_PROXY: "${DOUBAO_WORK_PROXY:-}"
     volumes:
       - ./accounts:/app/accounts
       - ./data:/app/data

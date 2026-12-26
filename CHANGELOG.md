@@ -1,5 +1,19 @@
 # 版本说明
 
+## v1.4.1 · 2026-12-26
+
+这一版针对 v1.4.0 运行约一天后再次出现 `710020702` 的回归做**会话重放、风控判定与身份一致性修复**。重点不是放宽重试，而是先消除网关自己制造的重放，再把上游真实的风控决策读出来并按账号级验证处理。完整说明见 [docs/V1.4.1_REGRESSION_REPORT.md](docs/V1.4.1_REGRESSION_REPORT.md)。
+
+- **修复重试把同一个请求原样再发一次（字节级重放）**：v1.4.0 的 `fresh_payload` 只是 `copy.deepcopy(payload)`，`710020702` 重试时 `local_conversation_id`、`local_message_id`、`unique_key`、`block_id`、`create_time_ms` 全都相同；`710022004` 同账号重试也会复用旧的 `unique_key`/`local_message_id`。上游会把相同 `local_conversation_id` 的再次请求判为 `710020702 system error`（`extra.is_replay=true`），导致“越重试越失败”。现在每次发送与重试（新会话、续接、挑战重试、`710020702` 重试）都通过 `rotate_payload_ids()` 轮换全部请求 ID，续接只保留 `conversation_id/section_id`。
+- **修复 `local_conversation_id` 格式**：按真实桌面抓包恢复为 `local_<16 位数字>` 前缀；v1.4.0 错发成纯 16 位数字，且续接时置空。
+- **按 `extra.decision` 识别风控验证，而不是只认 `710022004`**：`STREAM_ERROR` / HTTP 错误体中的 `extra.decision`（JSON 字符串或对象，支持 `type/kind=verify`、`from=shark_admin`、`verify_scene/scene`、`subtype`、`log_id`）现在先于外层错误码判断；即便上游把验证包在 `710020702` 或其它码里，也按风控验证处理，不再当作普通流错误反复重试或换账号扩散。`710010702` 修正为任务运行时不可用，不再误标账号“需官网验证”。
+- **账号验证状态真正落盘并防止越测越风控**：账号新增 `verification_required` 持久化字段；任何 verify 决策都会暂停账号并进入冷却。面板「测试」在冷却期内直接提示剩余时间且**不发送上游请求**（此前可用恢复探针绕过 30 分钟冷却，验证后连续点测试等于继续硬撞）；更新 Cookie 或清除冷却后才会重新探测。
+- **保留可操作的上游错误摘要并脱敏**：不再把 `STREAM_ERROR` 一律吞成 `upstream stream error`；保留截断后的 `error_msg`（如“当前对话人数过多”）、`is_replay`、`is_retryable`、`log_id`，同时正则擦除 `sessionid/sid_tt/ttwid/msToken/a_bogus/s_v_web_id/odin_tt` 等敏感值，方便面板和日志直接看到真实原因。
+- **Set-Cookie 轮换真正回写并加密落盘**：此前注释声称保留轮换，但 Cookie 只存在内存 `httpx` jar 中，重载/重建客户端就丢。现在每次流结束把 jar 合并回账号、更新加密账号文件（不因轮换重建连接池，显式导入仍会重建）。
+- **身份来源透明化**：账号新增 `identity_source`（`captured` 桌面端真实抓取 / `derived` 派生设备号），面板「设备信息」直接显示。Windows 抓取包/离线扫描保留真实桌面 `device_id/UA` 标为 captured；扫码、浏览器登录、纯 Cookie 导入标为 derived，提醒这类账号更容易在风控上被按“设备号不真实”识别。
+- **可选统一出口代理**：新增 `DOUBAO_WORK_PROXY`（聊天、图片 API、对象存储上传均复用），供云主机/机房部署账号走与平时官方客户端相同出口；代理值含密码时不会出现在配置 repr/日志中。
+- 新增 `tests/test_v1_4_1.py` 7 条回归测试（ID 轮换、重放重试、verify 决策、账号验证持久化与冷却保护、Cookie 轮换落盘、身份来源、代理客户端）并更新旧重试/协议断言；全量测试通过。
+
 ## v1.4.0 · 2026-12-25
 
 这一版是对照多个公开转 API 项目与真实客户端抓包做的**上游协议与连接层重构**，目标是解决 v1.3.x 面板「测试账号」与智能体请求持续报 `710020702`、长任务断流、首字长时间空白的问题。完整调研对照见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。

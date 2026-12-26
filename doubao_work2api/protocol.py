@@ -319,6 +319,57 @@ def _uuid1() -> str:
     return str(uuid.uuid1(node=node))
 
 
+def _local_conversation_id() -> str:
+    """Return a fresh client-side conversation id.
+
+    The official desktop client uses ``local_`` plus 16 decimal digits.  Every
+    outgoing turn (including continuations and retries) must have a fresh id:
+    reusing one is treated by upstream as a replayed request and returns
+    710020702 ``system error`` with ``extra.is_replay``.
+    """
+    return f"local_{10**15 + uuid.uuid4().int % (2 * 10**15)}"
+
+
+def rotate_payload_ids(
+    payload: dict[str, Any],
+    *,
+    conversation_id: str = "",
+    section_id: str = "",
+    continue_conversation: bool = False,
+) -> dict[str, Any]:
+    """Rotate every per-request identifier before a new send/retry.
+
+    Keeps message content and attachments intact, but makes the request a new
+    upstream message rather than a byte-identical replay.  Callers pass a copy
+    so an object already handed to the transport is never mutated mid-flight.
+    """
+    now_ms = int(time.time() * 1000)
+    meta = payload.setdefault("client_meta", {})
+    meta["local_conversation_id"] = _local_conversation_id()
+    conversation_id = str(conversation_id or "").strip()
+    continue_conversation = continue_conversation and bool(conversation_id)
+    meta["conversation_id"] = conversation_id if continue_conversation else ""
+    meta["last_section_id"] = str(section_id or "") if continue_conversation else ""
+    meta["last_message_index"] = None
+    option = payload.setdefault("option", {})
+    option["create_time_ms"] = now_ms
+    option["unique_key"] = _uuid1()
+    option["need_create_conversation"] = not continue_conversation
+    recovery = option.get("recovery_option")
+    if isinstance(recovery, dict):
+        recovery["req_create_time_sec"] = now_ms // 1000
+    ext = payload.setdefault("ext", {})
+    ext["sub_conv_firstmet_type"] = "0" if continue_conversation else "1"
+    for message in payload.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        message["local_message_id"] = _uuid1()
+        for block in message.get("content_block") or []:
+            if isinstance(block, dict):
+                block["block_id"] = str(uuid.uuid4())
+    return payload
+
+
 def upstream_payload(
     request: ChatCompletionRequest,
     *,
@@ -378,7 +429,7 @@ def upstream_payload(
     need_create = not conversation_id or conversation_id == "0"
     local_message_id = _uuid1()
     unique_key = _uuid1()
-    local_conversation_id = str(10**15 + uuid.uuid4().int % (2 * 10**15)) if need_create else ""
+    local_conversation_id = _local_conversation_id()
     init_option = {"project_id": "", "need_ack_conversation": True}
     init_option_text = json.dumps(init_option, ensure_ascii=False, separators=(",", ":"))
     payload: dict[str, Any] = {

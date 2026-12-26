@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlencode
 
@@ -21,6 +21,7 @@ from .errors import (
     UpstreamChallengeError,
     UpstreamError,
     UpstreamRateLimitError,
+    UpstreamReplayError,
 )
 
 logger = logging.getLogger(__name__)
@@ -123,7 +124,188 @@ def _flow_trace(span: int = 1) -> str:
     return f"04-{left:016x}{right:016x}-{span:016x}-01"
 
 
+_SECRET_IN_TEXT = re.compile(
+    r"(?i)\b(sessionid(?:_ss)?|sid_tt|ttwid|msToken|a_bogus|s_v_web_id|odin_tt)=([^;\s&]+)"
+)
+
+
+def _safe_upstream_text(value: Any, limit: int = 240) -> str:
+    """Keep upstream's actionable message, redact cookie-like values."""
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    text = str(value).replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        return ""
+    text = _SECRET_IN_TEXT.sub(lambda match: f"{match.group(1)}=***", text)
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
+def _nested_dicts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = [payload]
+    for key in ("extra", "data"):
+        value = _json_object(payload.get(key))
+        if value is not None and value is not payload:
+            found.append(value)
+            nested_extra = _json_object(value.get("extra"))
+            if nested_extra is not None and nested_extra is not value:
+                found.append(nested_extra)
+    return found
+
+
+def _json_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and 0 < len(value) <= 65536:
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, str):
+            return _json_object(parsed)
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _verify_decision(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the risk-control verify decision, independent of outer code.
+
+    Real streams carry ``extra.decision`` as a JSON string, e.g.
+    {"type":"verify","from":"shark_admin","verify_scene":...,"log_id":...}.
+    The outer error code may be 710022004 today or another code (including
+    710020702) if upstream changes the wrapper; the decision is authoritative.
+    """
+    def is_verify(obj: dict[str, Any]) -> bool:
+        kind = obj.get("type") or obj.get("kind")
+        return str(kind or "").lower() == "verify"
+    for root in _nested_dicts(payload):
+        for key in ("decision", "extra_decision"):
+            decision = _json_object(root.get(key))
+            if decision is not None and is_verify(decision):
+                return decision
+        # Some payloads put the decision fields directly in extra.
+        if is_verify(root) and (
+            str(root.get("from", "")).lower() == "shark_admin"
+            or root.get("verify_scene") is not None
+            or root.get("scene") is not None
+        ):
+            return root
+    return None
+
+
+def _challenge_from_decision(
+    code: str, decision: dict[str, Any], payload: dict[str, Any],
+) -> UpstreamChallengeError:
+    scene = _safe_upstream_text(decision.get("verify_scene") or decision.get("scene"), 80)
+    subtype = _safe_upstream_text(decision.get("subtype"), 80)
+    decision_from = _safe_upstream_text(decision.get("from"), 40)
+    log_id = _safe_upstream_text(
+        decision.get("log_id") or payload.get("log_id") or payload.get("logid"), 64
+    )
+    details = [f"code={code or 'STREAM_ERROR'}"]
+    if scene:
+        details.append(f"场景={scene}")
+    if subtype:
+        details.append(f"类型={subtype}")
+    if log_id:
+        details.append(f"log_id={log_id}")
+    message = (
+        f"豆包返回风控人工验证（{'，'.join(details)}）。"
+        "请在网关所用同一身份/官方客户端完成验证后再试；"
+        "若网页已完成验证仍失败，请重新抓取同一客户端的最新 Cookie。"
+    )
+    return UpstreamChallengeError(
+        message,
+        code=code or "upstream_challenge",
+        verify_scene=scene,
+        decision_from=decision_from,
+        log_id=log_id,
+    )
+
+
+def _flag(payload: dict[str, Any], key: str) -> Any:
+    for root in _nested_dicts(payload):
+        if key in root:
+            return root[key]
+    return None
+
+
+def _as_flag(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes"}:
+        return True
+    if text in {"false", "0", "no"}:
+        return False
+    return None
+
+
+def _upstream_message(payload: dict[str, Any]) -> str:
+    for key in ("error_msg", "error_message", "message", "msg", "detail"):
+        text = _safe_upstream_text(payload.get(key))
+        if text:
+            return text
+    for root in _nested_dicts(payload):
+        for key in ("error_msg", "message", "msg"):
+            text = _safe_upstream_text(root.get(key))
+            if text:
+                return text
+    return ""
+
+
+def _error_code(payload: dict[str, Any]) -> str:
+    for root in (payload, *(_ for _ in _nested_dicts(payload)[1:])):
+        code = root.get("error_code") or root.get("code") or root.get("status_code")
+        if code not in (None, ""):
+            return str(code)
+    return ""
+
+
 def classify_status(status: int, body: str) -> None:
+    parsed: dict[str, Any] | None = None
+    try:
+        value = json.loads(body)
+        if isinstance(value, dict):
+            parsed = value
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if parsed is None and body and "shark_admin" in body and "verify" in body:
+        match = re.search(r'"(?:error_code|code)"\s*:\s*"?(\d+)"?', body)
+        code = match.group(1) if match else str(status)
+        scene_match = re.search(r'"verify_scene"\s*:\s*"([^"]+)"', body)
+        decision = {"type": "verify", "from": "shark_admin",
+                    "verify_scene": scene_match.group(1) if scene_match else ""}
+        raise _challenge_from_decision(code, decision, {})
+    safe_detail = _safe_upstream_text(parsed and _upstream_message(parsed), 200)
+    if parsed is not None:
+        decision = _verify_decision(parsed)
+        code = _error_code(parsed) or str(status)
+        if decision is not None:
+            raise _challenge_from_decision(code, decision, parsed)
+        if code == "710012001":
+            raise UpstreamAuthError(
+                f"Doubao session was revoked ({code}).", code=code
+            )
+        if status == 401:
+            raise UpstreamAuthError(
+                f"Doubao login is invalid or expired ({code}).", code=code
+            )
+        if status in {403, 412}:
+            raise UpstreamChallengeError(
+                f"豆包要求账号完成人工验证（code={code}, HTTP {status}）。"
+                "请在网关所用同一身份/官方客户端完成验证后再试。",
+                code=code,
+                log_id=_safe_upstream_text(parsed.get("log_id") or parsed.get("logid"), 64),
+            )
+        if status == 429:
+            code = code if code != "429" else "429"
+            raise UpstreamRateLimitError(
+                f"Doubao rate limit reached ({code}).", code=code
+            )
     if status == 401:
         raise UpstreamAuthError(
             "Doubao login is invalid or expired; import a fresh account.",
@@ -136,48 +318,124 @@ def classify_status(status: int, body: str) -> None:
             code=str(status),
         )
     if status == 429:
-        raise UpstreamRateLimitError(
-            "Doubao rate limit reached.", code="429"
-        )
+        raise UpstreamRateLimitError("Doubao rate limit reached.", code="429")
     if status >= 500:
+        suffix = f": {safe_detail}" if safe_detail else ""
         raise UpstreamError(
-            f"Doubao upstream returned HTTP {status}.", code=str(status)
+            f"Doubao upstream returned HTTP {status}{suffix}.",
+            code=str(status),
+            upstream_message=safe_detail,
         )
     if status >= 400:
-        detail = body[:500].strip() or "no response body"
+        detail = safe_detail or _safe_upstream_text(body[:500], 200) or "no response body"
         raise UpstreamError(
             f"Doubao upstream returned HTTP {status}: {detail}",
             code=str(status),
+            upstream_message=detail,
         )
 
 
 def classify_body_error(payload: dict[str, Any]) -> None:
-    code = str(payload.get("error_code") or payload.get("code") or payload.get("status_code") or "")
+    code = _error_code(payload)
+    event = str(payload.get("_event") or "")
+    upstream_message = _upstream_message(payload)
+    replay = _as_flag(_flag(payload, "is_replay")) is True
+    is_retryable = _as_flag(_flag(payload, "is_retryable"))
+    log_id = _safe_upstream_text(_flag(payload, "log_id") or _flag(payload, "logid"), 64)
+
+    # Risk-control verify is authoritative regardless of the wrapper code,
+    # including code=0/STREAM_ERROR frames and 710020702.
+    decision = _verify_decision(payload)
+    if decision is not None:
+        raise _challenge_from_decision(
+            code or ("STREAM_ERROR" if event else "upstream_challenge"),
+            decision,
+            payload,
+        )
+
     if code in {"0", "200", ""}:
-        if payload.get("_event") == "STREAM_ERROR":
-            raise UpstreamError("Doubao reported a stream error.", code="upstream_stream_error")
+        if event == "STREAM_ERROR":
+            if replay:
+                detail = f"：{upstream_message}" if upstream_message else ""
+                raise UpstreamReplayError(
+                    f"Doubao 判定请求为重放（710020702 system error{detail}）。",
+                    code="upstream_replay",
+                    upstream_message=upstream_message,
+                )
+            detail = f"：{upstream_message}" if upstream_message else ""
+            raise UpstreamError(
+                f"Doubao reported a stream error{detail}",
+                code="upstream_stream_error",
+                upstream_message=upstream_message,
+                is_retryable=is_retryable,
+                log_id=log_id,
+            )
         return
     if code in {"710012001"}:
+        detail = f"：{upstream_message}" if upstream_message else ""
         raise UpstreamAuthError(
-            "Doubao session was revoked; import a fresh account.", code=code
+            f"Doubao session was revoked ({code}{detail}); import a fresh account.",
+            code=code,
         )
     if code in {"710022002"}:
         # "当前服务访问频繁" — a frequency block: wait and retry later rather
         # than demanding a human captcha.
+        detail = f"：{upstream_message}" if upstream_message else ""
         raise UpstreamRateLimitError(
-            f"Doubao account is rate limited ({code}).", code=code
+            f"Doubao account is rate limited ({code}{detail}).", code=code
         )
-    if code in {"710022004", "710010702"}:
+    if code in {"710022004"}:
+        detail = f"：{upstream_message}" if upstream_message else ""
         raise UpstreamChallengeError(
-            f"Doubao requires account verification ({code}).", code=code
+            f"豆包要求账号完成人工验证（code={code}{detail}）。"
+            "请在网关所用同一身份/官方客户端完成验证后再试。",
+            code=code,
+            log_id=log_id,
         )
     if code in {"710022005", "710022006"}:
+        detail = f"：{upstream_message}" if upstream_message else ""
         raise UpstreamRateLimitError(
-            f"Doubao account is rate limited ({code}).", code=code
+            f"Doubao account is rate limited ({code}{detail}).", code=code
         )
-    # STREAM_ERROR may carry internal metadata; expose only its stable code.
-    message = "upstream stream error" if payload.get("_event") == "STREAM_ERROR" else (payload.get("message") or payload.get("msg") or "upstream error")
-    raise UpstreamError(f"Doubao error {code}: {message}", code=code)
+    if code in {"710010702"}:
+        # Work-task runtime unavailable (e.g. missing local tool_local queue),
+        # NOT an account identity challenge. Do not mark the account as
+        # requiring human verification.
+        detail = f"：{upstream_message}" if upstream_message else ""
+        raise UpstreamError(
+            f"Doubao work-task runtime unavailable ({code}{detail}).",
+            code=code,
+            upstream_message=upstream_message,
+            is_retryable=is_retryable,
+            log_id=log_id,
+        )
+    if code == "710020702" and replay:
+        detail = f"：{upstream_message}" if upstream_message else ""
+        raise UpstreamReplayError(
+            f"Doubao 判定请求为重放（710020702 system error{detail}）。",
+            code="upstream_replay",
+            upstream_message=upstream_message,
+        )
+    if upstream_message:
+        suffix = f" {upstream_message}"
+    else:
+        suffix = " upstream stream error" if event == "STREAM_ERROR" else ""
+    flags = []
+    if replay:
+        flags.append("is_replay")
+    if is_retryable is False:
+        flags.append("non_retryable")
+    if log_id:
+        flags.append(f"log_id={log_id}")
+    suffix += f" [{', '.join(flags)}]" if flags else ""
+    raise UpstreamError(
+        f"Doubao error {code}:{suffix}" if suffix else f"Doubao error {code}",
+        code=code,
+        upstream_message=upstream_message,
+        is_replay=replay,
+        is_retryable=is_retryable,
+        log_id=log_id,
+    )
 
 
 class DirectTransport:
@@ -192,29 +450,36 @@ class DirectTransport:
         # classic trigger pattern).
         self._pace_locks: dict[str, asyncio.Lock] = {}
         self._next_allowed: dict[str, float] = {}
+        self.on_cookies_rotated: Callable[[Account], Awaitable[None]] | None = None
 
     def _create_client(self, account: Account) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        options: dict[str, Any] = {
             # HTTP/1.1 can batch this upstream's SSE headers, events and final
             # marker for tens of seconds. Prefer HTTP/2 via ALPN; httpx still
             # negotiates HTTP/1.1 when the server does not support HTTP/2.
-            http2=True,
-            timeout=httpx.Timeout(
+            "http2": True,
+            "timeout": httpx.Timeout(
                 self.settings.request_timeout_seconds, connect=20
             ),
-            follow_redirects=False,
-            cookies=account.cookies,
-        )
+            "follow_redirects": False,
+            "cookies": account.cookies,
+        }
+        if self.settings.proxy:
+            options["proxy"] = self.settings.proxy
+        return httpx.AsyncClient(**options)
 
-    async def _client_for(self, account: Account) -> httpx.AsyncClient:
+    def _revision(self, account: Account) -> str:
         # Hash the imported credentials, not the client's cookie jar: responses
         # may refresh cookies, while an import must discard the old jar/pool.
-        revision = hashlib.sha256(json.dumps(
+        return hashlib.sha256(json.dumps(
             [account.cookies, account.device_id, account.web_id, account.device_name,
              account.app_id, account.client_profile, account.client_version, account.fingerprint, account.user_agent,
              repr(self.settings)],
             sort_keys=True,
         ).encode("utf-8")).hexdigest()
+
+    async def _client_for(self, account: Account) -> httpx.AsyncClient:
+        revision = self._revision(account)
         async with self._clients_lock:
             cached = self._clients.get(account.id)
             if cached is not None:
@@ -352,7 +617,50 @@ class DirectTransport:
             ) from exc
         finally:
             self._next_allowed[account.id] = time.monotonic() + interval
+            try:
+                await self._sync_cookies(account)
+            except Exception:  # cookie sync must never mask the real result
+                logger.warning("Could not persist rotated Doubao cookies", exc_info=True)
             lock.release()
+
+    async def _sync_cookies(self, account: Account) -> None:
+        """Write Set-Cookie rotations from the live client jar back to account.
+
+        v1.4.0 claimed rotations were kept, but the jar lived only in memory and
+        was discarded whenever the client was rebuilt/reloaded. Persisting the
+        rotated cookies keeps the next turn aligned with the official session.
+        """
+        async with self._clients_lock:
+            cached = self._clients.get(account.id)
+            if cached is None:
+                return
+            cookies = getattr(cached[1], "cookies", None)
+            jar = getattr(cookies, "jar", None)
+            if jar is None:
+                return
+            merged = dict(account.cookies)
+            changed = False
+            try:
+                items = list(jar)
+            except TypeError:
+                return
+            for cookie in items:
+                name = getattr(cookie, "name", "")
+                value = getattr(cookie, "value", None)
+                if name and value is not None and merged.get(name) != value:
+                    merged[name] = str(value)
+                    changed = True
+            if not changed:
+                return
+            account.cookies = merged
+            # A response rotation must not rebuild the client next turn (the
+            # jar already holds the rotated cookies). An explicit import still
+            # changes account.cookies outside this method and invalidates the
+            # cached revision, discarding the old jar/pool as intended.
+            self._clients[account.id] = (self._revision(account), cached[1])
+            callback = self.on_cookies_rotated
+        if callback is not None:
+            await callback(account)
 
     async def _stream_unlocked(
         self, account: Account, payload: dict[str, Any]
@@ -444,6 +752,13 @@ class DirectTransport:
                     parsed = json.loads(raw)
                 except json.JSONDecodeError:
                     raise UpstreamError('上游 SSE 事件不是有效 JSON。',code='invalid_upstream_event') from None
+                if isinstance(parsed, str):
+                    try:
+                        inner = json.loads(parsed)
+                    except json.JSONDecodeError:
+                        inner = None
+                    if isinstance(inner, dict):
+                        parsed = inner
                 if not isinstance(parsed, dict):
                     continue
                 parsed["_event"] = frame_event
