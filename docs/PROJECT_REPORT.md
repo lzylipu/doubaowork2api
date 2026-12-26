@@ -247,3 +247,11 @@ v1.4.1 已针对上述确定性缺陷做回归修复：所有重试/续接轮换
 `identity_source` 区分桌面端抓取与派生设备号、Cookie 轮换加密写回、新增 `DOUBAO_WORK_PROXY`、冷却期测试不发请求、
 `710010702` 不再误标验证、保留脱敏后的上游错误信息。完整根因、改动文件、用户升级恢复步骤与引用来源见
 [docs/V1.4.1_REGRESSION_REPORT.md](V1.4.1_REGRESSION_REPORT.md)。
+
+## 十一、v1.4.2 补充修复（2026-12）
+
+v1.4.1 只在“验证决策 + `710020702` 外壳”下立即暂停账号；当上游把 `extra.decision.type=verify` 包在
+`710022004` 外层时，错误码恰好等于 `710022004`，会误入“同账号短重试 3 次”路径，对已要求人工验证的账号
+连发 4 次被拒请求、放大风控。v1.4.2 给 `UpstreamChallengeError` 增加 `from_decision` 标志，凡来自解析出的
+verify 决策（任意外层码）一律立即暂停；纯 `710022004`（无决策）仍保留短重试。同时把 `api_key` 设为
+`repr=False`，与 `admin_password`/`proxy` 一致，避免配置 repr 泄露网关 Key。全量测试 `721 passed, 1 skipped`。

@@ -94,11 +94,15 @@ class UpstreamChallengeError(GatewayError):
     def __init__(self, message: str, *, code: str | None = None,
                  retry_after: int | None = None,
                  verify_scene: str = "", decision_from: str = "",
-                 log_id: str = "") -> None:
+                 log_id: str = "", from_decision: bool = False) -> None:
         super().__init__(message, code=code, retry_after=retry_after)
         self.verify_scene = verify_scene
         self.decision_from = decision_from
         self.log_id = log_id
+        # True when this error came from a parsed extra.decision verify block
+        # (authoritative risk-control signal), as opposed to a bare outer error
+        # code such as 710022004 that may still be worth a same-account retry.
+        self.from_decision = from_decision
 
 
 class UpstreamError(GatewayError):

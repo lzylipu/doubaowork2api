@@ -1,5 +1,11 @@
 # 版本说明
 
+## v1.4.2 · 2026-12-26
+
+- **修复风控验证决策被包在 `710022004` 外层时仍被连发 3 次重试**：v1.4.1 只在“验证决策 + `710020702` 外壳”下立即暂停；当上游把 `extra.decision.type=verify` 包在 `710022004` 里时，错误码恰好等于 `710022004`，会走进“同账号短重试 3 次”路径，等于对已要求人工验证的账号再连发 4 次被拒请求、放大风控。现在 `UpstreamChallengeError` 携带 `from_decision` 标志，凡来自解析出的 verify 决策（任意外层码）一律立即暂停账号，不再重试；纯 `710022004`（无决策）仍保留短重试。
+- **API Key 不再出现在 `Settings` 的 repr 中**：`transport` 用 `repr(settings)` 参与客户端缓存版本计算，而 `api_key` 此前未像 `admin_password`/`proxy` 一样设置 `repr=False`，属于泄露隐患；已统一隐藏。
+- 新增回归测试：`test_verify_decision_inside_710022004_does_not_retry`、`test_bare_710022004_without_decision_still_retries`；全量测试 `721 passed, 1 skipped`。
+
 ## v1.4.1 · 2026-12-26
 
 这一版针对 v1.4.0 运行约一天后再次出现 `710020702` 的回归做**会话重放、风控判定与身份一致性修复**。重点不是放宽重试，而是先消除网关自己制造的重放，再把上游真实的风控决策读出来并按账号级验证处理。完整说明见 [docs/V1.4.1_REGRESSION_REPORT.md](docs/V1.4.1_REGRESSION_REPORT.md)。

@@ -167,6 +167,43 @@ async def test_verify_decision_inside_710020702_marks_account_without_retry(tmp_
     assert transport.calls == 1
 
 
+async def test_verify_decision_inside_710022004_does_not_retry(tmp_path):
+    # A parsed verify decision is authoritative even under the 710022004
+    # wrapper: it must pause the account on the first attempt, not resend the
+    # challenge 3 more times and extend the risk-control flag.
+    payload = {
+        "_event": "STREAM_ERROR",
+        "error_code": 710022004,
+        "error_msg": "system error",
+        "extra": json.dumps({
+            "decision": {
+                "type": "verify",
+                "from": "shark_admin",
+                "verify_scene": "doubao_message_web",
+                "log_id": "log-9",
+            },
+        }),
+    }
+    transport = ScriptedTransport([classified_error(payload)])
+    service, pool = make_service(tmp_path, transport)
+    with pytest.raises(UpstreamChallengeError) as raised:
+        await service.complete(make_request())
+    assert transport.calls == 1
+    assert raised.value.code == "710022004"
+    assert raised.value.from_decision is True
+    assert pool.find("one").verification_required is True
+
+
+async def test_bare_710022004_without_decision_still_retries(tmp_path):
+    # A bare 710022004 (no verify decision) remains a same-account short retry.
+    bare = UpstreamChallengeError("challenge", code="710022004")
+    transport = ScriptedTransport([bare, ok_events("OK")])
+    service, pool = make_service(tmp_path, transport)
+    result = await service.complete(make_request())
+    assert result["choices"][0]["message"]["content"] == "OK"
+    assert transport.calls == 2
+
+
 async def test_replay_error_retries_once_as_fresh_chat_with_new_ids(tmp_path):
     replay = classified_error({
         "_event": "STREAM_ERROR",

@@ -2,11 +2,11 @@
 
 将豆包工作模型接入 OpenAI 兼容客户端的自部署网关，提供账号池和 Web 管理面板。
 
-**当前 v1.4.1** · [版本说明](CHANGELOG.md) · [项目复盘与成果文档](docs/PROJECT_REPORT.md) · [v1.4.1 回归修复说明](docs/V1.4.1_REGRESSION_REPORT.md) · **Python 3.10+** · **Windows / macOS / Linux**
+**当前 v1.4.2** · [版本说明](CHANGELOG.md) · [项目复盘与成果文档](docs/PROJECT_REPORT.md) · [v1.4.1 回归修复说明](docs/V1.4.1_REGRESSION_REPORT.md) · **Python 3.10+** · **Windows / macOS / Linux**
 
 导入自己的账号后，网关直接请求豆包官方上游，不需要桌面客户端或浏览器常驻。
 管理员密码与模型 API Key 独立，账号凭证加密保存在本地。
-v1.4.1 在 v1.4.0 桌面工作端协议基础上修复了重试重放、验证决策识别、Cookie 轮换回写与冷却绕过问题；详细原因、修复范围和恢复步骤见
+v1.4.1 在 v1.4.0 桌面工作端协议基础上修复了重试重放、验证决策识别、Cookie 轮换回写与冷却绕过问题；v1.4.2 进一步修复“验证决策包在 `710022004` 外层时仍连发 3 次重试”的风控放大问题，并把 API Key 从配置 repr 中隐藏。详细原因、修复范围和恢复步骤见
 [v1.4.1 回归修复说明](docs/V1.4.1_REGRESSION_REPORT.md)，协议调研背景见
 [项目复盘与成果文档](docs/PROJECT_REPORT.md)。
 

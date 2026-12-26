@@ -137,7 +137,10 @@ class ChatService:
                 retry_after=wait,
             )
         # Once the cooldown has elapsed (or the operator explicitly cleared
-        # it), a manual probe is allowed as the single recovery attempt.
+        # it), a manual probe is allowed as the single recovery attempt.  An
+        # account whose error_code marks verification but whose cooldown has
+        # not started (cooldown_until == 0) is probed through the targeted
+        # verification path and restored by mark_success on the first content.
         recovery = bool(target and target.enabled and target.failure_type == 'needs_verification')
         if recovery:
             request._verification_probe_id = account_id
@@ -848,7 +851,11 @@ class ChatService:
                             yield kind, text
                     if parser.has_content():
                         request._had_partial_output = True
-                    if emitted or exc.code != '710022004' or attempt >= len(CHALLENGE_RETRY_DELAYS):
+                    # A parsed verify decision is authoritative: pause the
+                    # account immediately instead of resending the challenge 3
+                    # more times (which only extends the risk-control flag).
+                    # Only a bare 710022004 without a decision may be retried.
+                    if exc.from_decision or emitted or exc.code != '710022004' or attempt >= len(CHALLENGE_RETRY_DELAYS):
                         raise
                     # A retry is a NEW client message, never a replayed one:
                     # rotate local_conversation_id/local_message_id/unique_key/

@@ -221,6 +221,7 @@ def _challenge_from_decision(
         verify_scene=scene,
         decision_from=decision_from,
         log_id=log_id,
+        from_decision=True,
     )
 
 

@@ -16,7 +16,7 @@ def _env_int(name: str, default: int) -> int:
 class Settings:
     host: str = "127.0.0.1"
     port: int = 18789
-    api_key: str = "sk-local-change-me"
+    api_key: str = field(default="sk-local-change-me", repr=False)
     data_dir: Path = Path("data")
     accounts_dir: Path = Path("accounts")
     upstream_base: str = "https://www.doubao.com"
